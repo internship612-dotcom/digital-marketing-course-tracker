@@ -5853,11 +5853,6 @@ function BranchModuleDetailPage() {
   const meta = catalog.find((m) => m.key === moduleKey);
   const { overview } = useBranchOverview();
   const branchModuleIds = overview?.modules.map((m) => m.id) ?? [];
-  
-  // Only check access after overview is loaded
-  if (overview != null && !branchModuleIds.includes(moduleKey)) {
-    return <><PageHeader kicker="Branch / module" title="Access denied." detail="This module does not belong to your branch." /></>;
-  }
   const [moduleTeachers, setModuleTeachers] = useState<Teacher[]>([]);
   const [teachersLoading, setTeachersLoading] = useState(true);
   const [teachersError, setTeachersError] = useState<string | null>(null);
@@ -5865,19 +5860,22 @@ function BranchModuleDetailPage() {
   const [showForm, setShowForm] = useState(false);
   const [showPwd, setShowPwd] = useState(false);
   const [form, setForm] = useState({ displayName: '', username: '', password: '' });
-  const [justCreated, setJustCreated] = useState<{ displayName: string; username: string; password: string } | null>(null);
+  const [justCreated, setJustCreated] = useState<{ id: number; displayName: string; username: string; password: string } | null>(null);
   const [justCreatedShown, setJustCreatedShown] = useState(false);
   const [revealedIds, setRevealedIds] = useState<number[]>([]);
   const [pwdEditId, setPwdEditId] = useState<number | null>(null);
   const [newPwd, setNewPwd] = useState('');
   const [newPwdShown, setNewPwdShown] = useState(false);
+  const [editLogin, setEditLogin] = useState<{ teacher: Teacher; displayName: string; username: string; password: string } | null>(null);
+  const [editSaving, setEditSaving] = useState(false);
+  const [editError, setEditError] = useState('');
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [createLoading, setCreateLoading] = useState(false);
   const [confirmPwd, setConfirmPwd] = useState('');
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [confirmError, setConfirmError] = useState('');
-  const [pending, setPending] = useState<{ type: 'reveal' | 'delete' | 'password' | 'create'; teacher?: Teacher } | null>(null);
+  const [pending, setPending] = useState<{ type: 'reveal' | 'delete' | 'password' | 'create' | 'edit'; teacher?: Teacher } | null>(null);
   const isZedking = overview?.branchName?.trim().toLowerCase() === 'zedking';
 
   const designation = `${moduleShort[moduleKey] ?? ''} Instructor`;
@@ -5914,8 +5912,8 @@ function BranchModuleDetailPage() {
         body: JSON.stringify(payload),
       });
       if (!res.ok) throw new Error('Failed to create login');
-      const teacher = await res.json();
-      setJustCreated({ displayName: teacher.displayName, username: teacher.username, password: form.password });
+      const teacher = await res.json() as Teacher;
+      setJustCreated({ id: teacher.id, displayName: teacher.displayName, username: teacher.username, password: form.password });
       setJustCreatedShown(false);
       setForm({ displayName: '', username: '', password: '' });
       setShowForm(false);
@@ -5963,6 +5961,53 @@ function BranchModuleDetailPage() {
     }
   };
 
+  const saveEditedLogin = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!editLogin || editSaving) return;
+    const { teacher, password } = editLogin;
+    const displayName = editLogin.displayName.trim();
+    const username = editLogin.username.trim();
+    const updates = {
+      displayName: displayName === teacher.displayName ? undefined : displayName,
+      username: username === teacher.username ? undefined : username,
+      password: password || undefined,
+    };
+    if (updates.displayName === undefined && updates.username === undefined && !updates.password) {
+      setEditError('Change at least one field.');
+      return;
+    }
+    if ((updates.displayName !== undefined && displayName.length < 2) || (updates.username !== undefined && username.length < 3)) {
+      setEditError('Enter a name with at least 2 characters and a user ID with at least 3 characters.');
+      return;
+    }
+    setEditSaving(true);
+    setEditError('');
+    try {
+      const res = await fetch(`/api/branch/modules/${moduleKey}/teachers/${teacher.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updates),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => null) as { error?: string } | null;
+        throw new Error(data?.error ?? 'Could not update teacher login.');
+      }
+      const saved = await res.json() as Teacher;
+      setModuleTeachers((teachers) => teachers.map((t) => t.id === saved.id ? saved : t));
+      if (justCreated?.id === saved.id) {
+        setJustCreated({ id: saved.id, displayName: saved.displayName, username: saved.username, password: password || justCreated.password });
+        if (password) setJustCreatedShown(false);
+      }
+      if (password) setRevealedIds((ids) => ids.filter((id) => id !== saved.id));
+      setSuccess(`Login for ${saved.displayName || saved.username} updated.`);
+      setEditLogin(null);
+    } catch (e) {
+      setEditError(e instanceof Error ? e.message : 'Could not update teacher login.');
+    } finally {
+      setEditSaving(false);
+    }
+  };
+
   const verifyBranchPassword = () => {
     if (!pending || !confirmPwd) return;
     setConfirmBusy(true); setConfirmError('');
@@ -5980,6 +6025,11 @@ function BranchModuleDetailPage() {
         } else if (pending.type === 'password' && pending.teacher) {
           const t = pending.teacher;
           setPwdEditId(t.id); setNewPwd(''); setNewPwdShown(false);
+        } else if (pending.type === 'edit' && pending.teacher) {
+          const teacher = pending.teacher;
+          closePwdEdit();
+          setEditError('');
+          setEditLogin({ teacher, displayName: teacher.displayName, username: teacher.username, password: '' });
         } else if (pending.type === 'delete' && pending.teacher) {
           const t = pending.teacher;
           fetch(`/api/branch/modules/${moduleKey}/teachers/${t.id}`, {
@@ -6006,7 +6056,12 @@ function BranchModuleDetailPage() {
       .finally(() => { if (pending?.type !== 'delete') setConfirmBusy(false); });
   };
 
+  if (overview != null && !branchModuleIds.includes(moduleKey)) {
+    return <><PageHeader kicker="Branch / module" title="Access denied." detail="This module does not belong to your branch." /></>;
+  }
   if (!meta) return <><PageHeader kicker="Branch / module" title="Module not found." detail="That module does not exist." /></>;
+
+  const pendingTeacherName = pending?.teacher?.displayName || pending?.teacher?.username;
 
   return <>
     <PageHeader kicker="Branch / module detail" title={meta.name} detail={`Manage and oversee the ${meta.name.toLowerCase()} module.`} />
@@ -6103,6 +6158,7 @@ function BranchModuleDetailPage() {
                 </p>
                 <div className="ml-auto flex gap-2">
                   <Button variant="outline" size="sm" onClick={() => { if (isZedking) { setPending({ type: 'password', teacher: t }); } else { if (pwdEditId === t.id) { closePwdEdit(); return; } setPwdEditId(t.id); setNewPwd(''); setNewPwdShown(false); } }} data-testid={`button-change-password-${t.id}`}><KeyRound size={14} /> Change password</Button>
+                  {isZedking && <Button type="button" variant="outline" size="icon" className="h-9 w-9" title="Edit teacher login" aria-label={`Edit login for ${name}`} onClick={() => setPending({ type: 'edit', teacher: t })} data-testid={`button-edit-teacher-${t.id}`}><Pencil size={14} /></Button>}
                   <Button variant="outline" size="sm" onClick={() => { if (isZedking) { setPending({ type: 'delete', teacher: t }); } else { handleDelete(t); } }} data-testid={`button-delete-teacher-${t.id}`}><Trash2 size={14} /> Delete</Button>
                 </div>
               </div>
@@ -6129,12 +6185,37 @@ function BranchModuleDetailPage() {
 
     <BranchModuleStatusSection moduleKey={moduleKey} />
 
+    <Dialog open={editLogin != null} onOpenChange={(open) => { if (!open && !editSaving) setEditLogin(null); }}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>Edit teacher login</DialogTitle>
+          <DialogDescription>Leave the new password blank to keep the current password.</DialogDescription>
+        </DialogHeader>
+        {editLogin && <form onSubmit={saveEditedLogin} className="grid gap-4" data-testid="form-edit-teacher-login">
+          <Field label="Name" value={editLogin.displayName} onChange={(e) => setEditLogin({ ...editLogin, displayName: e.target.value })} required minLength={2} disabled={editSaving} data-testid="input-edit-teacher-name" />
+          <Field label="User ID" value={editLogin.username} onChange={(e) => setEditLogin({ ...editLogin, username: e.target.value })} required minLength={3} disabled={editSaving} data-testid="input-edit-teacher-username" />
+          <PasswordField label="New password (optional)" value={editLogin.password} onChange={(e) => setEditLogin({ ...editLogin, password: e.target.value })} minLength={6} autoComplete="new-password" disabled={editSaving} data-testid="input-edit-teacher-password" />
+          {editError && <p role="alert" className="text-sm text-destructive">{editError}</p>}
+          <DialogFooter className="gap-2">
+            <Button type="button" variant="outline" disabled={editSaving} onClick={() => setEditLogin(null)}>Cancel</Button>
+            <Button type="submit" disabled={editSaving} data-testid="button-save-teacher-edit">{editSaving ? 'Saving…' : 'Save changes'}</Button>
+          </DialogFooter>
+        </form>}
+      </DialogContent>
+    </Dialog>
+
     {pending && (
       <div className="fixed inset-0 z-50 grid place-items-center bg-primary/30 p-4" data-testid="modal-branch-confirm">
         <div className="w-full max-w-sm rounded-xl border border-border bg-card p-5 shadow-lg">
           <p className="font-mono-ui text-[10px] uppercase tracking-[0.18em] text-primary">Branch verification</p>
-          <h3 className="mt-1 font-display text-xl font-bold">{pending.type === 'reveal' ? 'See teacher password' : pending.type === 'password' ? 'Change teacher password' : pending.type === 'delete' ? 'Delete teacher login' : 'Create teacher login'}</h3>
-          <p className="mt-1 text-sm text-muted-foreground">{pending.type === 'reveal' ? `Enter your branch password to see the password for ${pending.teacher?.displayName || pending.teacher?.username}.` : pending.type === 'password' ? `Enter your branch password to set a new password for ${pending.teacher?.displayName || pending.teacher?.username}.` : pending.type === 'delete' ? `This permanently removes the login for ${pending.teacher?.displayName || pending.teacher?.username}. Enter your branch password to confirm.` : `Enter your branch password to create a new teacher login.`}</p>
+          <h3 className="mt-1 font-display text-xl font-bold">{{ reveal: 'See teacher password', password: 'Change teacher password', delete: 'Delete teacher login', create: 'Create teacher login', edit: 'Edit teacher login' }[pending.type]}</h3>
+          <p className="mt-1 text-sm text-muted-foreground">{{
+            reveal: `Enter your branch password to see the password for ${pendingTeacherName}.`,
+            password: `Enter your branch password to set a new password for ${pendingTeacherName}.`,
+            delete: `This permanently removes the login for ${pendingTeacherName}. Enter your branch password to confirm.`,
+            create: 'Enter your branch password to create a new teacher login.',
+            edit: `Enter your branch password to edit the login for ${pendingTeacherName}.`,
+          }[pending.type]}</p>
           <form onSubmit={(e) => { e.preventDefault(); verifyBranchPassword(); }} className="mt-4 grid gap-3">
             <PasswordField label="Branch password" value={confirmPwd} onChange={(e) => setConfirmPwd(e.target.value)} autoFocus required data-testid="input-branch-confirm-password" toggleTestId="button-toggle-branch-confirm-pwd" />
             {confirmError && <p className="text-xs text-destructive" data-testid="status-branch-confirm-error">{confirmError}</p>}
