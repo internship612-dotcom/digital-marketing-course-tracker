@@ -1,5 +1,5 @@
 import { createPortal } from 'react-dom';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import {
   getGetCurrentUserQueryKey,
   getListAllAssessmentsQueryKey,
@@ -6280,6 +6280,24 @@ function TeacherAttendanceFromRoute() {
   return user ? <AttendanceRegisterPage user={user} /> : null;
 }
 
+type TeacherClassTest = {
+  id: number;
+  date: string;
+  title: string;
+  marks: { studentId: string; studentName: string; marks: number | null; feedback: string | null; notApplicable?: boolean; enteredAt: string | null }[];
+};
+
+function teacherClassTestsQuery(module: CurrentUser['module'], date: string) {
+  return {
+    queryKey: ['/api/teacher/class-tests', module, date] as const,
+    queryFn: async ({ signal }: { signal: AbortSignal }): Promise<TeacherClassTest[]> => {
+      const res = await fetch(`/api/teacher/class-tests?date=${encodeURIComponent(date)}`, { signal });
+      if (!res.ok) throw new Error('Could not load class tests.');
+      return res.json();
+    },
+  };
+}
+
 // Marks for one project, for every student on the module roster at once. The single-student
 
 // form still lives on the record; this is the pass you make when you have a class full of
@@ -6321,9 +6339,14 @@ function AssessmentRegisterPage({ user }: { user: CurrentUser }) {
   const [classTestError, setClassTestError] = useState('');
   const [classTestNotice, setClassTestNotice] = useState('');
   const [classTestViewOpen, setClassTestViewOpen] = useState(false);
-  const [classTestView, setClassTestView] = useState<{ id: number; date: string; title: string; marks: { studentId: string; studentName: string; marks: number | null; feedback: string | null; notApplicable?: boolean; enteredAt: string | null }[] }[] | null>(null);
-  const [classTestViewLoading, setClassTestViewLoading] = useState(false);
-  // Tapping a date tile expands that test's per-student marks list. Only one open at a time.
+  const [classTestViewDate, setClassTestViewDate] = useState('');
+  const [classTestToDelete, setClassTestToDelete] = useState<Pick<TeacherClassTest, 'id' | 'date' | 'title'> | null>(null);
+  const [classTestDeleting, setClassTestDeleting] = useState(false);
+  const [classTestDeleteError, setClassTestDeleteError] = useState('');
+  const classTestsForEntry = useQuery({ ...teacherClassTestsQuery(user.module, classTestDate), enabled: classTestOpen && !!classTestDate });
+  const classTestsForView = useQuery({ ...teacherClassTestsQuery(user.module, classTestViewDate), enabled: classTestViewOpen && !!classTestViewDate });
+  const classTestsOnDate = classTestsForEntry.data ?? [];
+  // Tapping a test expands its per-student marks list. Only one open at a time.
   const [expandedTestId, setExpandedTestId] = useState<number | null>(null);
   // Which bucket the open test shows: marked, N/A, or absent/leave/not marked.
   const [testViewFilter, setTestViewFilter] = useState<'marked' | 'na' | 'absent'>('marked');
@@ -6450,55 +6473,53 @@ finally { setDeletingId(''); setSaving(''); }
       // making a duplicate.
       const savedId = (data as { id?: number }).id;
       if (typeof savedId === 'number') setClassTestId(savedId);
-      void loadTestsOnDate(classTestDate).catch(() => undefined);
+      const { queryKey } = teacherClassTestsQuery(user.module, classTestDate);
+      await queryClient.cancelQueries({ queryKey });
+      void queryClient.invalidateQueries({ queryKey });
       setClassTestNotice(`Saved marks for ${classTestTitle.trim()} on ${classTestDate}.`);
     } catch { setClassTestError('Could not save those marks. Try again.'); }
     finally { setClassTestSaving(false); }
   };
 
-  const loadClassTests = async () => {
-    setClassTestViewLoading(true); setClassTestError('');
+  const deleteClassTest = async () => {
+    if (!classTestToDelete) return;
+    const { id, date } = classTestToDelete;
+    setClassTestDeleting(true);
+    setClassTestDeleteError('');
     try {
-      const res = await fetch('/api/teacher/class-tests');
-      const data = res.ok ? await res.json() : null;
-      if (data == null) { setClassTestError('Could not load class tests.'); return; }
-      setClassTestView(data as typeof classTestView);
-    } catch { setClassTestError('Could not load class tests.'); }
-    finally { setClassTestViewLoading(false); }
+      const res = await fetch(`/api/teacher/class-tests/${id}`, { method: 'DELETE' });
+      if (!res.ok && res.status !== 404) throw new Error('Could not delete this test.');
+      const { queryKey } = teacherClassTestsQuery(user.module, date);
+      await queryClient.cancelQueries({ queryKey });
+      queryClient.setQueryData<TeacherClassTest[]>(queryKey, (tests) => tests?.filter((test) => test.id !== id));
+      void queryClient.invalidateQueries({ queryKey });
+      setExpandedTestId((current) => current === id ? null : current);
+      if (classTestId === id) {
+        fillClassTest(null);
+        setClassTestError('');
+        setClassTestNotice('');
+      }
+      setClassTestToDelete(null);
+    } catch { setClassTestDeleteError('Could not delete this test. Try again.'); }
+    finally { setClassTestDeleting(false); }
   };
-
-  // The View button opens the list; the dialog's own useEffect loads it.
-  useEffect(() => {
-    if (classTestViewOpen) void loadClassTests();
-  }, [classTestViewOpen]);
 
   // A day can hold several tests (different groups sit different papers). Picking a
   // date lists the tests already saved on it; the form starts as a NEW test, and
   // choosing a saved one from the Test select fills in its title, marks, feedback and
   // N/A so it can be corrected without retyping everyone.
-  const [classTestsOnDate, setClassTestsOnDate] = useState<NonNullable<typeof classTestView>>([]);
   const [classTestId, setClassTestId] = useState<number | null>(null);
-  const fillClassTest = (test: NonNullable<typeof classTestView>[number] | null) => {
+  const fillClassTest = useCallback((test: TeacherClassTest | null) => {
     if (!test) { setClassTestId(null); setClassTestTitle(''); setClassTestMarks({}); return; }
     const next: Record<string, { marks: string; feedback: string; na?: boolean }> = {};
     for (const m of test.marks) next[m.studentId] = { marks: m.marks == null ? '' : String(m.marks), feedback: m.feedback ?? '', na: m.notApplicable === true };
     setClassTestId(test.id);
     setClassTestTitle(test.title);
     setClassTestMarks(next);
-  };
-  const loadTestsOnDate = useCallback(async (date: string) => {
-    const res = await fetch('/api/teacher/class-tests');
-    const data = res.ok ? await res.json() as NonNullable<typeof classTestView> : [];
-    const onDate = data.filter((t) => String(t.date).slice(0, 10) === date);
-    setClassTestsOnDate(onDate);
-    return onDate;
   }, []);
   useEffect(() => {
-    if (!classTestOpen || !/^\d{4}-\d{2}-\d{2}$/.test(classTestDate)) return;
-    fillClassTest(null);
-    void loadTestsOnDate(classTestDate).catch(() => undefined);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [classTestOpen, classTestDate, loadTestsOnDate]);
+    if (classTestOpen) fillClassTest(null);
+  }, [classTestOpen, classTestDate, fillClassTest]);
 
   // Search inside the class-test marks table: only the matching students render,
   // so a teacher can jump straight to one student's marks without scrolling the
@@ -6687,10 +6708,10 @@ finally { setDeletingId(''); setSaving(''); }
         {classTestNotice && <p className="rounded-md bg-emerald-500/10 px-3 py-2 text-sm font-medium text-emerald-700" data-testid="status-class-test-success">{classTestNotice}</p>}
         <div className="flex flex-wrap items-end gap-3">
           <label className="grid gap-1.5 text-sm font-medium">Test date
-            <Input type="date" value={classTestDate} onChange={(e) => setClassTestDate(e.target.value)} data-testid="input-class-test-date" />
+            <Input type="date" value={classTestDate} onChange={(e) => setClassTestDate(e.target.value)} disabled={classTestSaving} data-testid="input-class-test-date" />
           </label>
           {classTestsOnDate.length > 0 && <label className="grid gap-1.5 text-sm font-medium">Test
-            <Select value={classTestId == null ? 'new' : String(classTestId)} onValueChange={(value) => fillClassTest(value === 'new' ? null : classTestsOnDate.find((t) => String(t.id) === value) ?? null)}>
+            <Select value={classTestId == null ? 'new' : String(classTestId)} onValueChange={(value) => fillClassTest(value === 'new' ? null : classTestsOnDate.find((t) => String(t.id) === value) ?? null)} disabled={classTestSaving}>
               <SelectTrigger className="h-9 w-56 bg-card" data-testid="select-class-test"><SelectValue /></SelectTrigger>
               <SelectContent side="bottom" avoidCollisions={false} className="max-h-72">
                 <SelectItem value="new">+ New test on this date</SelectItem>
@@ -6702,7 +6723,11 @@ finally { setDeletingId(''); setSaving(''); }
             <Input placeholder="e.g. Mid-term paper" value={classTestTitle} onChange={(e) => setClassTestTitle(e.target.value)} data-testid="input-class-test-title" />
           </label>
           <div className="flex items-center gap-2">
-            <Button type="button" variant="outline" onClick={() => { setClassTestView(null); setClassTestViewOpen(true); }}>View</Button>
+            <Button type="button" variant="outline" disabled={classTestSaving} onClick={() => {
+              setClassTestViewDate(classTestDate);
+              setExpandedTestId(null);
+              setClassTestViewOpen(true);
+            }}>View</Button>
             <Button type="button" onClick={saveClassTest} disabled={classTestSaving} data-testid="button-save-class-test">{classTestSaving ? 'Saving…' : 'Save marks'}</Button>
           </div>
         </div>
@@ -6748,16 +6773,24 @@ finally { setDeletingId(''); setSaving(''); }
       </DialogContent>
     </Dialog>
 
-    <Dialog open={classTestViewOpen} onOpenChange={(v) => { if (!v) { setClassTestViewOpen(false); setClassTestView(null); setExpandedTestId(null); setClassTestError(''); } }}>
+    <Dialog open={classTestViewOpen} onOpenChange={setClassTestViewOpen}>
       <DialogContent className="sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>Class tests</DialogTitle>
-          <DialogDescription>Every test held on this module, newest first. Tap a date tile to see the marks uploaded for it.</DialogDescription>
+          <DialogDescription>Choose a date and open a test to see its marks.</DialogDescription>
         </DialogHeader>
-        {classTestViewLoading ? <div className="space-y-3">{[1, 2, 3].map((i) => <div key={i} className="h-16 animate-pulse rounded-md bg-muted" />)}</div>
-          : (classTestView ?? []).length === 0 ? <p className="text-sm text-muted-foreground">No class tests recorded yet.</p>
+        <label className="grid w-fit gap-1.5 text-sm font-medium">Test date
+          <Input type="date" value={classTestViewDate} onChange={(e) => {
+            setClassTestViewDate(e.target.value);
+            setExpandedTestId(null);
+          }} data-testid="input-class-test-view-date" />
+        </label>
+        {!classTestViewDate ? <p className="text-sm text-muted-foreground">Select a test date.</p>
+          : classTestsForView.isLoading ? <div className="space-y-3" role="status" aria-label="Loading class tests">{[1, 2, 3].map((i) => <div key={i} className="h-16 animate-pulse rounded-md bg-muted" />)}</div>
+          : classTestsForView.isError && !classTestsForView.data ? <p role="alert" className="text-sm text-destructive">Could not load class tests for this date.</p>
+          : !classTestsForView.data?.length ? <p className="text-sm text-muted-foreground">No class tests recorded for this date.</p>
           : <div className="max-h-[60vh] space-y-2 overflow-y-auto">
-            {(classTestView ?? []).map((test) => {
+            {classTestsForView.data.map((test) => {
               const expanded = expandedTestId === test.id;
               // Three buckets: Marked (has marks), N/A (did not sit this test), and
               // Absent = everyone else — absent, on leave, or never marked. Enrolled students
@@ -6793,6 +6826,10 @@ finally { setDeletingId(''); setSaving(''); }
                     {chip('marked', 'Marked', 'bg-primary text-primary-foreground')}
                     {chip('na', 'N/A', 'bg-amber-500 text-white')}
                     {chip('absent', 'Absent', 'bg-destructive text-destructive-foreground')}
+                    <Button type="button" variant="ghost" size="icon" className="h-8 w-8 text-destructive hover:text-destructive" title="Delete test" aria-label={`Delete ${test.title} on ${testDay}`} onClick={() => {
+                      setClassTestDeleteError('');
+                      setClassTestToDelete({ id: test.id, date: testDay, title: test.title });
+                    }} data-testid={`button-delete-class-test-${test.id}`}><Trash2 size={15} /></Button>
                     <ChevronDown size={14} className={`text-muted-foreground transition-transform ${expanded ? 'rotate-180' : ''}`} />
                   </div>
                 </div>
@@ -6821,7 +6858,23 @@ finally { setDeletingId(''); setSaving(''); }
             })}
           </div>}
         <DialogFooter className="gap-2 sm:justify-end">
-          <Button type="button" variant="outline" onClick={() => { setClassTestViewOpen(false); setClassTestView(null); setExpandedTestId(null); }}>Close</Button>
+          <Button type="button" variant="outline" onClick={() => setClassTestViewOpen(false)}>Close</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+
+    <Dialog open={classTestToDelete != null} onOpenChange={(open) => { if (!open && !classTestDeleting) setClassTestToDelete(null); }}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>Delete class test?</DialogTitle>
+          <DialogDescription>
+            {classTestToDelete && `Delete “${classTestToDelete.title}” on ${classTestToDelete.date} and all its saved marks and feedback? This cannot be undone.`}
+          </DialogDescription>
+        </DialogHeader>
+        {classTestDeleteError && <p role="alert" className="text-sm text-destructive">{classTestDeleteError}</p>}
+        <DialogFooter className="gap-2 sm:justify-end">
+          <Button type="button" variant="outline" disabled={classTestDeleting} onClick={() => setClassTestToDelete(null)}>Cancel</Button>
+          <Button type="button" variant="destructive" disabled={classTestDeleting} onClick={deleteClassTest} data-testid="button-confirm-delete-class-test">{classTestDeleting ? 'Deleting…' : 'Delete test'}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

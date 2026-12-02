@@ -794,10 +794,21 @@ router.get(
       res.status(400).json({ error: "Choose a valid module." });
       return;
     }
+    const date = req.query.date;
+    const parsedDate = parseDayParam(date);
+    if (date !== undefined && (
+      typeof date !== "string" || !parsedDate || date.startsWith("0000-") || parsedDate.toISOString().slice(0, 10) !== date
+    )) {
+      res.status(400).json({ error: "Choose a valid test date." });
+      return;
+    }
     const tests = await db
       .select()
       .from(classTestsTable)
-      .where(eq(classTestsTable.module, req.auth.module))
+      .where(and(
+        eq(classTestsTable.module, req.auth.module),
+        typeof date === "string" ? eq(classTestsTable.date, date) : undefined,
+      ))
       .orderBy(desc(classTestsTable.date));
     const out: {
       id: number;
@@ -965,6 +976,32 @@ router.post(
         });
     }
 res.json({ id: test.id, date, title, saved: true });
+  },
+);
+
+router.delete(
+  "/teacher/class-tests/:id",
+  requireRole("teacher"),
+  async (req, res): Promise<void> => {
+    if (!req.auth?.module) {
+      res.status(400).json({ error: "Choose a valid module." });
+      return;
+    }
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id < 1 || id > 2_147_483_647) {
+      res.status(400).json({ error: "Choose a valid class test." });
+      return;
+    }
+    // The foreign key removes only this test's marks in the same operation.
+    const [deleted] = await db
+      .delete(classTestsTable)
+      .where(and(eq(classTestsTable.id, id), eq(classTestsTable.module, req.auth.module)))
+      .returning({ id: classTestsTable.id });
+    if (!deleted) {
+      res.status(404).json({ error: "That class test was not found." });
+      return;
+    }
+    res.status(204).end();
   },
 );
 
