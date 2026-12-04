@@ -1,3 +1,4 @@
+import { aiProjectPlan, standardProjectPlan } from '../../api-server/src/lib/project-plan';
 import { createPortal } from 'react-dom';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import {
@@ -3806,8 +3807,6 @@ function StudentProfilePage({ user }: { user: CurrentUser }) {
 }
 
 // Student project page — per module: left column has Project Plan (open) + Project Guidelines (open),
-// right column has a single "Upload Project" box that opens a dialog to pick which of the 12 projects,
-// enter a name and a link. The 12 projects are back-to-back 15-day windows from the joining date (cycle = project number).
 function StudentProjectPage() {
   const { data: user } = useCurrentUser();
   const { docs, failed } = useCourseDocuments('student');
@@ -3912,22 +3911,30 @@ function StudentProjectPage() {
     }
   };
 
-  // Each project is its own 15-day window from the joining date; the report carries the
-  // schedule, so the labels show real dates rather than "Month N — Project P".
   const { report: scheduleReport } = useStudentReport('/api/student/monthly');
   const schedule = scheduleReport?.projectSchedule ?? [];
-  const getProjectLabel = (cycle: number) => {
-    const slot = schedule.find((s) => s.cycle === cycle);
-    return slot ? `Project ${cycle} · ${projectWindow(slot)}` : `Project ${cycle}`;
+  const getProjectOptions = (module: Module) => {
+    const plan = module === 'ai' ? aiProjectPlan : standardProjectPlan;
+    return plan.map(({ cycle, endCycle, name }, index) => ({
+      cycle,
+      project: index + 1,
+      name,
+      start: schedule.find((slot) => slot.cycle === cycle)?.start,
+      due: schedule.find((slot) => slot.cycle === endCycle)?.due,
+    }));
   };
-  // The upload dialog opens on the project running today (or the next one coming up).
-  const currentCycle = () => {
+  const getProjectLabel = ({ project, name, start, due }: ReturnType<typeof getProjectOptions>[number]) => {
+    const window = start && due ? ` · ${projectWindow({ start, due })}` : '';
+    return `Project ${project}${window}${name ? ` (${name})` : ''}`;
+  };
+  const currentCycle = (module: Module) => {
     const today = todayIso();
-    return (schedule.find((s) => s.start <= today && today <= s.due)
-      ?? schedule.find((s) => today < s.start))?.cycle ?? 12;
+    const options = getProjectOptions(module);
+    return (options.find(({ start, due }) => start && due && start <= today && today <= due)
+      ?? options.find(({ start, due }) => start && due && today < start)
+      ?? options[options.length - 1]).cycle;
   };
-
-  const PROJECT_CYCLES = 12;
+  const projectOptions = openDialog ? getProjectOptions(openDialog.module) : [];
   const [deleteConfirm, setDeleteConfirm] = useState<{ module: Module; cycle: number; name: string } | null>(null);
   const [deletePwd, setDeletePwd] = useState('');
   const [deleteBusy, setDeleteBusy] = useState(false);
@@ -4020,7 +4027,7 @@ Uploaded Projects
                     <p className="text-xs text-muted-foreground">
                       Select which project, give it a name, and paste its link — a website, a game, a Drive or GitHub file, any platform works.
                     </p>
-                    <Button variant="default" size="default" onClick={() => openUploadDialog(meta.key, currentCycle())} className="w-full" disabled={dialogSaving}>
+                    <Button variant="default" size="default" onClick={() => openUploadDialog(meta.key, currentCycle(meta.key))} className="w-full" disabled={dialogSaving}>
                       {dialogSaving ? 'Opening…' : 'Upload Project'}
                     </Button>
                   </div>
@@ -4038,7 +4045,7 @@ Uploaded Projects
           <DialogHeader>
             <DialogTitle>Upload Project</DialogTitle>
             <DialogDescription>
-              Select which of your 12 projects this is, give it a name, and paste the link.
+              Select which of your {projectOptions.length} projects this is, give it a name, and paste the link.
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-4 py-4">
@@ -4049,9 +4056,9 @@ Uploaded Projects
                   <SelectValue placeholder="Select project" />
                 </SelectTrigger>
                 <SelectContent>
-                  {Array.from({ length: PROJECT_CYCLES }, (_, i) => i + 1).map((c) => (
-                    <SelectItem key={c} value={String(c)}>
-                      {getProjectLabel(c)}
+                  {projectOptions.map((option) => (
+                    <SelectItem key={option.cycle} value={String(option.cycle)}>
+                      {getProjectLabel(option)}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -4119,7 +4126,7 @@ Uploaded Projects
 
       {/* View Uploaded Projects Dialog */}
       <Dialog open={viewUploadedModule !== null} onOpenChange={(open) => !open && setViewUploadedModule(null)}>
-        <DialogContent className="max-w-lg">
+        <DialogContent className="max-w-3xl">
           <DialogHeader>
             <DialogTitle>Uploaded Projects — {viewUploadedModule ? moduleNames[viewUploadedModule] : ''}</DialogTitle>
             <DialogDescription>
@@ -4134,42 +4141,36 @@ Uploaded Projects
                 return <p className="text-sm text-muted-foreground text-center py-8">No projects uploaded yet.</p>;
               }
               return (
-                <div className="grid gap-3 grid-cols-3">
+                <div className="grid gap-3">
                   {submittedCycles.map((c) => {
+                    const option = viewUploadedModule && getProjectOptions(viewUploadedModule).find(({ cycle }) => cycle === c);
+                    const projectLabel = option ? getProjectLabel(option) : `Project ${c} (previous plan)`;
                     const sub = moduleSubs[c];
                     const isGraded = sub.marks != null;
                     const linkUrl = sub.projectLink || '';
                     const isVideo = /(youtu\.be\/|youtube\.com\/|vimeo\.com\/|\.mp4|\.mov|\.avi|\.webm)/i.test(linkUrl);
                     return (
-                      <div key={c} className="rounded-lg border border-border bg-background p-3 flex flex-col gap-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium text-sm truncate">{getProjectLabel(c)}</span>
-                          {isGraded && <span className="rounded-full bg-green-100 text-green-700 text-xs px-2 py-0.5 font-medium">Graded</span>}
-                          {isVideo && <span className="rounded-full bg-blue-100 text-blue-700 text-xs px-2 py-0.5 font-medium">Video</span>}
+                      <article key={c} className="flex flex-wrap items-center justify-between gap-x-5 gap-y-3 rounded-lg border border-border bg-background p-4">
+                        <div className="min-w-0 flex-[1_1_15rem] space-y-1">
+                          <h3 className="break-words text-sm font-semibold">{projectLabel}</h3>
+                          <p className="break-words text-sm">{sub.projectName}</p>
+                          <p className="text-xs text-muted-foreground">Student ID {user?.studentId ?? '-'}</p>
                         </div>
-                        <div className="min-h-[2.5rem]">
-                          <a href={sub.projectLink} target="_blank" rel="noopener noreferrer" className="block truncate text-sm text-primary underline" title={sub.projectName}>
-                            {sub.projectName}
-                          </a>
-                        </div>
-                        <div className="flex items-center gap-1 text-xs text-muted-foreground">
-                          <span>ID: {user?.studentId ?? '-'}</span>
-                          <span>•</span>
-                          <span>{getProjectLabel(c)}</span>
-                        </div>
-                        <div className="flex items-center justify-between pt-2 border-t border-border/50">
-                          <a href={sub.projectLink} target="_blank" rel="noopener noreferrer" className="text-xs text-primary hover:underline">
-                            Open Link <ExternalLink size={12} />
-                          </a>
-                          {isGraded ? (
-                            <span className="text-xs text-muted-foreground">Marked · cannot delete</span>
-                          ) : (
-                            <Button variant="outline" size="sm" onClick={(e) => { e.preventDefault(); deleteProject(viewUploadedModule!, c); }} data-testid={`delete-view-project-${viewUploadedModule}-${c}`}>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {isGraded && <span className="rounded-full bg-green-100 px-2 py-0.5 text-xs font-medium text-green-700">Graded</span>}
+                          {isVideo && <span className="rounded-full bg-blue-100 px-2 py-0.5 text-xs font-medium text-blue-700">Video</span>}
+                          <Button asChild variant="outline" size="sm">
+                            <a href={sub.projectLink} target="_blank" rel="noopener noreferrer">
+                              Open Link <ExternalLink size={12} />
+                            </a>
+                          </Button>
+                          {!isGraded && (
+                            <Button variant="outline" size="sm" onClick={() => deleteProject(viewUploadedModule!, c)} aria-label={`Delete ${sub.projectName}`} data-testid={`delete-view-project-${viewUploadedModule}-${c}`}>
                               <Trash2 size={12} />
                             </Button>
                           )}
                         </div>
-                      </div>
+                      </article>
                     );
                   })}
                 </div>
@@ -6461,9 +6462,13 @@ function AssessmentRegisterPage({ user }: { user: CurrentUser }) {
     void load(monthKey || todayIso().slice(0, 7));
   }, [monthKey, load]);
 
-  // All twelve projects are always offered; the count says how many students have that
-  // project due in the picked month (0 = nobody this month).
-  const allProjects = Array.from({ length: 12 }, (_, i) => i + 1);
+  const isAi = user.module === 'ai';
+  const allProjects = (isAi ? aiProjectPlan : standardProjectPlan).map(({ cycle, name }, index) => ({
+    cycle,
+    label: `Project ${index + 1}${name ? ` (${name})` : ''}`,
+  }));
+  const labelForCycle = (cycle: number) =>
+    allProjects.find((project) => project.cycle === cycle)?.label ?? `Project ${cycle}`;
 
   const all = students.data ?? [];
   const query = search.trim().toLowerCase();
@@ -6471,7 +6476,7 @@ function AssessmentRegisterPage({ user }: { user: CurrentUser }) {
   const projectRows = !ready ? []
     : projectFilter === 0 ? [...monthRows].sort((a, b) => a.cycle - b.cycle || a.fullName.localeCompare(b.fullName))
     : monthRows.filter((row) => row.cycle === projectFilter);
-  const projectLabel = projectFilter === 0 ? 'All projects' : `Project ${projectFilter}`;
+  const projectLabel = projectFilter === 0 ? 'All projects' : projectFilter === '' ? '' : labelForCycle(projectFilter);
   const uploadedCount = projectRows.filter((row) => !!row.projectLink).length;
   const notUploadedCount = projectRows.length - uploadedCount;
   const uploadRows = uploadFilter === 'all' ? projectRows
@@ -6498,7 +6503,7 @@ function AssessmentRegisterPage({ user }: { user: CurrentUser }) {
       });
       if (!res.ok) { setError('Could not save those marks. Try again.'); return; }
       setSaved((v) => ({ ...v, [key]: true }));
-      setNotice(`Saved for ${target.fullName} (${target.studentId}) — project ${target.cycle}.`);
+      setNotice(`Saved for ${target.fullName} (${target.studentId}) — ${labelForCycle(target.cycle)}.`);
     } catch { setError('Could not save those marks. Try again.'); }
     finally { setSaving(''); }
   };
@@ -6618,7 +6623,7 @@ finally { setDeletingId(''); setSaving(''); }
     <PageHeader
       kicker={`Teacher / ${user.module ? moduleNames[user.module] : 'module desk'}`}
       title="Mark Assessment"
-      detail="Pick a calendar month: every student whose project falls due in it is listed, with which project it is and its 15-day window from their joining date. Type marks and feedback and press Save."
+      detail="Pick a calendar month: every student whose project falls due in it is listed, with which project it is and its date range from their joining date. Type marks and feedback and press Save."
       action={<div className="flex flex-wrap items-center gap-2"><Button type="button" size="sm" variant="outline" onClick={() => setClassTestOpen(true)} data-testid="button-open-class-test"><BookOpen size={15} /> Class test</Button><Link href="/teacher/students" className="flex items-center gap-2 rounded-lg border border-accent/35 bg-accent/15 px-3 py-2 text-xs font-semibold text-primary hover:bg-accent/30" data-testid="link-assessment-student-list"><Users size={15} /> Open student list</Link></div>}
     />
 
@@ -6636,10 +6641,14 @@ finally { setDeletingId(''); setSaving(''); }
         </label>
         <label className="grid gap-1.5 text-sm font-medium">Project
           <Select value={projectFilter === '' ? undefined : String(projectFilter)} onValueChange={(value) => setProjectFilter(Number(value))}>
-            <SelectTrigger className="h-9 w-48 bg-card" data-testid="select-assessment-project"><SelectValue placeholder="Select project" /></SelectTrigger>
+            <SelectTrigger className={isAi ? "h-9 w-72 max-w-[80vw] bg-card" : "h-9 w-48 bg-card"} data-testid="select-assessment-project"><SelectValue placeholder="Select project" /></SelectTrigger>
             <SelectContent side="bottom" avoidCollisions={false} className="max-h-72">
               <SelectItem value="0">All projects{monthKey !== '' ? ` (${monthRows.length})` : ''}</SelectItem>
-              {allProjects.map((p) => <SelectItem key={p} value={String(p)}>Project {p}{monthKey !== '' ? ` (${monthRows.filter((row) => row.cycle === p).length})` : ''}</SelectItem>)}
+              {allProjects.map(({ cycle, label }) => (
+                <SelectItem key={cycle} value={String(cycle)}>
+                  {label}{monthKey !== '' ? ` (${monthRows.filter((row) => row.cycle === cycle).length})` : ''}
+                </SelectItem>
+              ))}
             </SelectContent>
           </Select>
         </label>
@@ -6653,7 +6662,7 @@ finally { setDeletingId(''); setSaving(''); }
         {([['all', `All (${projectRows.length})`], ['uploaded', `Uploaded (${uploadedCount})`], ['not-uploaded', `Not uploaded (${notUploadedCount})`]] as const).map(([value, label]) =>
           <Button key={value} type="button" size="sm" variant={uploadFilter === value ? 'default' : 'outline'} className="h-8" onClick={() => setUploadFilter(value)} data-testid={`button-upload-filter-${value}`}>{label}</Button>)}
       </div>}
-      <p className="mt-3 text-xs text-muted-foreground">Every project runs 15 days from the student's joining date (project 1 = days 1–15, project 2 = days 16–30, …) and is listed in the month it falls due. A blank marks box saves as 'not marked' — after saving you get an Edit button on that row.</p>
+      <p className="mt-3 text-xs text-muted-foreground">{isAi ? "Projects 4 and 5 run for 30 days. Other projects run for 15 days." : "Every project runs 15 days from the student's joining date."} Projects are listed in the month they fall due. A blank marks box saves as 'not marked' — after saving you get an Edit button on that row.</p>
     </section>
 
     {!ready && <p className="mt-5 rounded-xl border border-border bg-muted/40 px-4 py-3 text-sm text-muted-foreground" data-testid="status-assessment-pick">Select a month and a project to see the students.</p>}
@@ -6665,7 +6674,7 @@ finally { setDeletingId(''); setSaving(''); }
       </div>
 
       {loading ? <div className="space-y-3">{[1, 2, 3, 4].map((i) => <div key={i} className="h-14 animate-pulse rounded-md bg-muted" />)}</div>
-        : shownRows.length === 0 ? <EmptyState title={projectRows.length === 0 ? (projectFilter === 0 ? 'No projects due this month' : `No Project ${projectFilter} due this month`) : uploadRows.length === 0 ? (uploadFilter === 'uploaded' ? 'Nobody has uploaded yet' : 'Everyone has uploaded') : 'No matching students'} detail={projectRows.length === 0 ? `Nobody's ${projectFilter === 0 ? 'project' : `Project ${projectFilter}`} falls due in ${monthNameFromKey(monthKey)}. Try another month.` : uploadRows.length === 0 ? 'Switch the upload status filter to see the other students.' : 'Try a name, student ID, contact number or email.'} icon={UserRound} />
+        : shownRows.length === 0 ? <EmptyState title={projectRows.length === 0 ? (projectFilter === 0 ? 'No projects due this month' : `No ${projectLabel} due this month`) : uploadRows.length === 0 ? (uploadFilter === 'uploaded' ? 'Nobody has uploaded yet' : 'Everyone has uploaded') : 'No matching students'} detail={projectRows.length === 0 ? `Nobody's ${projectFilter === 0 ? 'project' : projectLabel} falls due in ${monthNameFromKey(monthKey)}. Try another month.` : uploadRows.length === 0 ? 'Switch the upload status filter to see the other students.' : 'Try a name, student ID, contact number or email.'} icon={UserRound} />
         : <div className="overflow-x-auto">
           <table className="w-full border-collapse text-left text-sm" data-testid="table-assessment">
             <thead>
@@ -6697,7 +6706,7 @@ finally { setDeletingId(''); setSaving(''); }
                     <Link href={`/teacher/students/${student.id}`} className="font-semibold hover:underline">{student.fullName}</Link>
                   </td>
                   <td className="py-2 pr-3 whitespace-nowrap" data-testid={`project-slot-${key}`}>
-                    <span className="font-semibold">Project {entry.cycle}</span>
+                    <span className="font-semibold">{labelForCycle(entry.cycle)}</span>
                     <span className="block text-xs text-muted-foreground">{projectWindow(entry)}{overdue ? "" : " · not due yet"}</span>
                   </td>
                   <td className="py-2 pr-3">
@@ -6715,7 +6724,7 @@ finally { setDeletingId(''); setSaving(''); }
                   <td className="py-2 pr-3">
                     <span className="flex items-center gap-1">
                       <Input className="h-9 w-44 lg:w-56" placeholder="Short feedback" value={row.feedback} onChange={(e) => setCell({ feedback: e.target.value })} data-testid={`input-feedback-${key}`} />
-                      <Button type="button" size="sm" variant="ghost" className="h-9 w-9 shrink-0 p-0" onClick={() => setFeedbackTarget({ key, label: `${student.fullName} (${student.id}) · project ${entry.cycle}` })} disabled={!row.feedback.trim()} title="See the complete feedback" data-testid={`button-view-feedback-${key}`}>
+                      <Button type="button" size="sm" variant="ghost" className="h-9 w-9 shrink-0 p-0" onClick={() => setFeedbackTarget({ key, label: `${student.fullName} (${student.id}) · ${labelForCycle(entry.cycle)}` })} disabled={!row.feedback.trim()} title="See the complete feedback" data-testid={`button-view-feedback-${key}`}>
                         <Eye size={15} />
                       </Button>
                     </span>
@@ -6728,10 +6737,10 @@ finally { setDeletingId(''); setSaving(''); }
                        {isSaved && <>
                         <Button type="button" size="sm" variant="ghost" onClick={() => {
                           setSaved((v) => ({ ...v, [key]: false }));
-                          setNotice(`Editing ${student.id} project ${entry.cycle} — type the new marks and press Update.`);
+                          setNotice(`Editing ${student.id} ${labelForCycle(entry.cycle)} — type the new marks and press Update.`);
                           marksBox.current[key]?.focus();
                         }} className="h-8 w-8 shrink-0 p-0" title="Edit marks" aria-label="Edit marks" data-testid={`button-edit-marks-${key}`}><Pencil size={14} /></Button>
-                        <Button type="button" size="sm" variant="ghost" className="h-8 w-8 shrink-0 p-0 text-destructive hover:text-destructive" onClick={() => setDeleteTarget({ key, label: `${student.fullName} (${student.id}) · project ${entry.cycle}` })} disabled={saving === key || loading || deletingId === key} data-testid={`button-delete-marks-${key}`} title="Delete saved marks">
+                        <Button type="button" size="sm" variant="ghost" className="h-8 w-8 shrink-0 p-0 text-destructive hover:text-destructive" onClick={() => setDeleteTarget({ key, label: `${student.fullName} (${student.id}) · ${labelForCycle(entry.cycle)}` })} disabled={saving === key || loading || deletingId === key} data-testid={`button-delete-marks-${key}`} title="Delete saved marks">
                           <Trash2 size={14} />
                         </Button>
                       </>}

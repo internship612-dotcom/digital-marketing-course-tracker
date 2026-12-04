@@ -1,3 +1,4 @@
+import { aiProjectPlan, standardProjectPlan } from '../lib/project-plan';
 import { Router, type IRouter, type Request } from "express";
 import { randomInt } from "node:crypto";
 import { PDFParse } from "pdf-parse";
@@ -1409,7 +1410,7 @@ router.get(
 // Shared by the module desk, the admin module report and the branch module report: every
 // (student, project) of `module` falling due in `monthKey`, optionally only one branch's
 // students. Students who left the course are cut at their last day by projectSchedule.
-async function assessmentMonth(module: string, monthKey: string, branchId: number | null) {
+async function assessmentMonth(module: string, monthKey: string, branchId: number | null, plan = standardProjectPlan) {
   const currentKey = todayIso().slice(0, 7);
 
   const students = await db
@@ -1452,7 +1453,7 @@ async function assessmentMonth(module: string, monthKey: string, branchId: numbe
     projectLink: string | null;
   }> = [];
   for (const student of students) {
-    for (const slot of projectSchedule(student.dateOfJoining, student.leftOn)) {
+    for (const slot of projectSchedule(student.dateOfJoining, student.leftOn, plan)) {
       monthKeys.add(slot.due.slice(0, 7));
       if (slot.due.slice(0, 7) !== monthKey) continue;
       const record = assessments.find((a) => a.studentId === student.id && a.cycle === slot.cycle);
@@ -1490,7 +1491,8 @@ router.get(
       res.status(400).json({ error: "Choose a valid module." });
       return;
     }
-    res.json(await assessmentMonth(req.auth.module, monthParam(req.query.month), null));
+    const plan = req.auth.module === "ai" ? aiProjectPlan : standardProjectPlan;
+    res.json(await assessmentMonth(req.auth.module, monthParam(req.query.month), null, plan));
   },
 );
 
@@ -1875,20 +1877,19 @@ function courseMonths(joinedOn: string | null, events: ReadonlyMap<string, strin
 // events included — this is the "Day 1–15, Day 16–30" of the project plan). Project N is
 // cycle N, so stored marks keep their meaning; only the window each one covers comes from
 // here. A project belongs to the calendar month its due date falls in.
-const PROJECT_COUNT = 12;
 const PROJECT_DAYS = 15;
 
 type ProjectSlot = { cycle: number; start: string; due: string };
 
 // A student who left keeps only the projects that fell due on or before their last day.
-function projectSchedule(joinedOn: string | null, leftOn: string | null = null): ProjectSlot[] {
+function projectSchedule(joinedOn: string | null, leftOn: string | null = null, plan = standardProjectPlan): ProjectSlot[] {
   if (!joinedOn) return [];
   const joined = new Date(`${joinedOn}T00:00:00Z`);
   if (Number.isNaN(joined.getTime())) return [];
-  return Array.from({ length: PROJECT_COUNT }, (_, index) => {
-    const start = new Date(joined.getTime() + index * PROJECT_DAYS * 86_400_000);
-    const due = new Date(start.getTime() + (PROJECT_DAYS - 1) * 86_400_000);
-    return { cycle: index + 1, start: isoDay(start), due: isoDay(due) };
+  return plan.map(({ cycle, endCycle }) => {
+    const start = new Date(joined.getTime() + (cycle - 1) * PROJECT_DAYS * 86_400_000);
+    const due = new Date(joined.getTime() + (endCycle * PROJECT_DAYS - 1) * 86_400_000);
+    return { cycle, start: isoDay(start), due: isoDay(due) };
   }).filter((slot) => !leftOn || slot.due <= leftOn);
 }
 
