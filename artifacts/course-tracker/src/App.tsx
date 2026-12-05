@@ -3006,7 +3006,7 @@ function projectWindow(slot: { start?: string; due?: string }): string {
   return slot.start && slot.due ? `${shortDay(slot.start)} – ${shortDay(slot.due)}` : '';
 }
 type ReportModule = { module: Module; present: number; absent: number; leave?: number; total: number; percentage: number; recorded: boolean; presentDates?: string[]; absentDates?: string[]; leaveDates?: string[]; cancelledClasses?: { date: string; reason: string }[]; projects: ProjectMark[] };
-type ReportMonth = { month: number; start: string | null; end: string | null; present: number; absent: number; leave?: number; total: number; percentage: number; recorded: boolean; presentDates?: string[]; absentDates?: string[]; leaveDates?: string[]; events?: { date: string; title: string }[]; modules: ReportModule[] };
+type ReportMonth = { month: number; start: string | null; end: string | null; assessmentOnly?: boolean; present: number; absent: number; leave?: number; total: number; percentage: number; recorded: boolean; presentDates?: string[]; absentDates?: string[]; leaveDates?: string[]; events?: { date: string; title: string }[]; modules: ReportModule[] };
 type StudentReport = {
   joinedOn: string | null;
   courseStart: string | null;
@@ -3090,10 +3090,13 @@ function MonthlyProgress({ report, compact = false, moduleFilter, classTestsUrl 
   // therefore lands on the live month rather than month 1; a course that has not started
   // or has already finished falls back to the first month with records.
   const [month, setMonth] = useState(() => courseMonthFor(report, todayIso()));
-  const selected = report.months.find((m) => m.month === month) ?? report.months[0];
-  if (!selected) return null;
+  const assessmentMonth = report.months.find((m) => m.month === month) ?? report.months[0];
+  const attendanceMonths = report.months.filter((m) => !m.assessmentOnly);
+  const selected = assessmentMonth?.assessmentOnly ? attendanceMonths.at(-1) : assessmentMonth;
+  if (!assessmentMonth || !selected) return null;
   const range = monthRange(selected);
   const shownModules = moduleFilter ? selected.modules.filter((item) => item.module === moduleFilter) : selected.modules;
+  const assessmentModules = moduleFilter ? assessmentMonth.modules.filter((item) => item.module === moduleFilter) : assessmentMonth.modules;
   // With a filter on, the headline tiles count that module's days rather than the
   // "present for anything that day" total.
   const scoped = moduleFilter ? shownModules[0] : null;
@@ -3153,8 +3156,8 @@ const scopeLabel = moduleFilter ? moduleNames[moduleFilter] : null;
           {range && <p className="mt-1 text-xs text-muted-foreground">{calendarMonthName(selected.start, `Month ${selected.month}`)} · {range}{report.joinedOn ? ` · admitted ${report.joinedOn}` : ''}</p>}
         </div>
         <label className="grid gap-1.5 text-sm font-medium">Month
-          <select className="h-9 rounded-md border border-input bg-card px-3 text-sm" value={month} onChange={(e) => setMonth(Number(e.target.value))} data-testid="select-report-month">
-            {report.months.map((m) => <option key={m.month} value={m.month}>{calendarMonthName(m.start, `Month ${m.month}`)}{m.recorded ? '' : ' — no records'}</option>)}
+          <select className="h-9 rounded-md border border-input bg-card px-3 text-sm" value={selected.month} onChange={(e) => setMonth(Number(e.target.value))} data-testid="select-report-month">
+            {attendanceMonths.map((m) => <option key={m.month} value={m.month}>{calendarMonthName(m.start, `Month ${m.month}`)}{m.recorded ? '' : ' — no records'}</option>)}
           </select>
         </label>
       </div>
@@ -3199,19 +3202,19 @@ const scopeLabel = moduleFilter ? moduleNames[moduleFilter] : null;
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <p className="text-xs font-semibold text-primary">Assessments{scopeLabel ? ` · ${scopeLabel}` : ''}</p>
-          <h2 className={`mt-1 font-display font-bold ${compact ? 'text-xl' : 'text-2xl'}`}>Project marks — {calendarMonthName(selected.start, `Month ${selected.month}`)}</h2>
+          <h2 className={`mt-1 font-display font-bold ${compact ? 'text-xl' : 'text-2xl'}`}>Project marks — {calendarMonthName(assessmentMonth.start, `Month ${assessmentMonth.month}`)}</h2>
           <p className="mt-1 text-xs text-muted-foreground">Projects are listed by the end of their submission window.</p>
         </div>
         <div className="flex items-center gap-2">
           {/* Same height, one line: the "Month N" options already say what the box is. */}
           <Button type="button" size="sm" variant="outline" className="h-9 text-sm" onClick={() => setClassTestsOpen(true)} data-testid="button-open-student-class-tests" title="Class tests"><FileText size={15} /> Class tests</Button>
-          <select aria-label="Month" className="h-9 rounded-md border border-input bg-card px-3 text-sm" value={month} onChange={(e) => setMonth(Number(e.target.value))} data-testid="select-marks-month">
+          <select aria-label="Month" className="h-9 rounded-md border border-input bg-card px-3 text-sm" value={assessmentMonth.month} onChange={(e) => setMonth(Number(e.target.value))} data-testid="select-marks-month">
             {report.months.map((m) => <option key={m.month} value={m.month}>{calendarMonthName(m.start, `Month ${m.month}`)}</option>)}
           </select>
         </div>
       </div>
       <div className={`mt-5 grid gap-3 ${compact || scoped ? '' : 'lg:grid-cols-3'}`}>
-        {shownModules.map((item) => <div key={item.module} className="min-w-0 rounded-lg border border-border p-4" data-testid={`card-marks-${item.module}`}>
+        {assessmentModules.map((item) => <div key={item.module} className="min-w-0 rounded-lg border border-border p-4" data-testid={`card-marks-${item.module}`}>
           <p className="font-semibold">{moduleNames[item.module]}</p>
           <div className="mt-3 grid gap-2">
             {item.projects.length === 0 && <p className="text-xs text-muted-foreground" data-testid={`no-projects-${item.module}`}>No project falls due this month.</p>}

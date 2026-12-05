@@ -1971,14 +1971,26 @@ async function buildStudentReport(studentId: string, teacherModule?: Module) {
   const cancellations = await classCancellationsFor(moduleKeys);
   const schedules = new Map(moduleKeys.map((module) => [module, projectSchedule(module, joinedOn, leftOn)]));
 
-  const months = slices.map((slice, sliceIndex) => {
-    // Projects sit in the month their due date falls in. A late joiner's last projects
-    // fall due after the last attendance month ends, so the last month also takes those
-    // rather than letting them disappear from the report.
-    const isLast = sliceIndex === slices.length - 1;
+  // A late joiner's submission windows can run past the last attendance month.
+  const reportSlices: Array<CourseMonth & { assessmentOnly?: boolean }> = [...slices];
+  const lastDue = [...schedules.values()].reduce((latest, schedule) => {
+    const due = schedule.at(-1)?.due;
+    return due && due > latest ? due : latest;
+  }, "");
+  let reportEnd = reportSlices.at(-1)?.end;
+  while (reportEnd && reportEnd < lastDue) {
+    const lastDay = new Date(`${reportEnd}T00:00:00Z`);
+    const start = isoDay(utcDay(lastDay.getUTCFullYear(), lastDay.getUTCMonth() + 1, 1));
+    const nextMonth = utcDay(lastDay.getUTCFullYear(), lastDay.getUTCMonth() + 2, 1);
+    const monthEnd = isoDay(new Date(nextMonth.getTime() - 86_400_000));
+    reportEnd = monthEnd < lastDue ? monthEnd : lastDue;
+    reportSlices.push({ month: reportSlices.length + 1, start, end: reportEnd, days: [], assessmentOnly: true });
+  }
+
+  const months = reportSlices.map((slice) => {
     const perModule = moduleKeys.map((module) => {
       const dueHere = (schedules.get(module) ?? []).filter(
-        (slot) => slot.due >= slice.start && (slot.due <= slice.end || isLast),
+        (slot) => slot.due >= slice.start && slot.due <= slice.end,
       );
       const moduleCancellations = cancellations.get(module) ?? new Map<string, string>();
       const moduleDays = slice.days.filter((day) => !moduleCancellations.has(day));
@@ -2037,6 +2049,7 @@ async function buildStudentReport(studentId: string, teacherModule?: Module) {
       month: slice.month,
       start: slice.start,
       end: slice.end,
+      ...(slice.assessmentOnly ? { assessmentOnly: true } : {}),
       present,
       absent,
       leave,
@@ -2048,7 +2061,7 @@ async function buildStudentReport(studentId: string, teacherModule?: Module) {
       // denominator is short instead of leaving a student wondering where days went. Counted
       // from start/end rather than from slice.days, because an event on a Sunday is a no-op
       // that must not be advertised as a lost day.
-      events: [...events]
+      events: (slice.assessmentOnly ? [] : [...events])
         .filter(([day]) => day >= slice.start && day <= slice.end)
         .map(([day, title]) => ({ date: day, title })),
       percentage: overallDays.length ? Math.round((present / overallDays.length) * 100) : 0,
