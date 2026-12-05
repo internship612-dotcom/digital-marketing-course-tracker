@@ -1,4 +1,4 @@
-import { aiProjectPlan, standardProjectPlan } from '../lib/project-plan';
+import { projectPlanForModule, projectSchedule } from '../lib/project-plan';
 import { Router, type IRouter, type Request } from "express";
 import { randomInt } from "node:crypto";
 import { PDFParse } from "pdf-parse";
@@ -1393,7 +1393,7 @@ router.get(
       )
       .orderBy(asc(assessmentsTable.cycle));
     const byCycle = Object.fromEntries(
-      Array.from({ length: 12 }, (_, i) => i + 1).map((cycle) => {
+      projectPlanForModule(req.auth.module).map(({ cycle }) => {
         const found = rows.find((r) => r.cycle === cycle);
         return [cycle, found ? assessmentView(found, student.fullName) : { cycle, marks: null, feedback: null, projectName: null, enteredAt: null }];
       }),
@@ -1410,7 +1410,7 @@ router.get(
 // Shared by the module desk, the admin module report and the branch module report: every
 // (student, project) of `module` falling due in `monthKey`, optionally only one branch's
 // students. Students who left the course are cut at their last day by projectSchedule.
-async function assessmentMonth(module: string, monthKey: string, branchId: number | null, plan = standardProjectPlan) {
+async function assessmentMonth(module: string, monthKey: string, branchId: number | null) {
   const currentKey = todayIso().slice(0, 7);
 
   const students = await db
@@ -1453,7 +1453,7 @@ async function assessmentMonth(module: string, monthKey: string, branchId: numbe
     projectLink: string | null;
   }> = [];
   for (const student of students) {
-    for (const slot of projectSchedule(student.dateOfJoining, student.leftOn, plan)) {
+    for (const slot of projectSchedule(module, student.dateOfJoining, student.leftOn)) {
       monthKeys.add(slot.due.slice(0, 7));
       if (slot.due.slice(0, 7) !== monthKey) continue;
       const record = assessments.find((a) => a.studentId === student.id && a.cycle === slot.cycle);
@@ -1491,8 +1491,7 @@ router.get(
       res.status(400).json({ error: "Choose a valid module." });
       return;
     }
-    const plan = req.auth.module === "ai" ? aiProjectPlan : standardProjectPlan;
-    res.json(await assessmentMonth(req.auth.module, monthParam(req.query.month), null, plan));
+    res.json(await assessmentMonth(req.auth.module, monthParam(req.query.month), null));
   },
 );
 
@@ -1530,7 +1529,7 @@ router.get(
 );
 
 // Whole-class assessment view: every student on this module with their marks
-// across all twelve cycles, keyed by student id so the Class Assessment page can
+// across the active project plan, keyed by student id so the Class Assessment page can
 // search and filter without a per-cycle round trip.
 router.get(
   "/teacher/assessments/class",
@@ -1543,7 +1542,10 @@ router.get(
     const rows = await db
       .select()
       .from(assessmentsTable)
-      .where(eq(assessmentsTable.module, req.auth.module));
+      .where(and(
+        eq(assessmentsTable.module, req.auth.module),
+        inArray(assessmentsTable.cycle, projectPlanForModule(req.auth.module).map(({ cycle }) => cycle)),
+      ));
     const out: Record<string, Record<number, { marks: number | null; feedback: string | null; projectName: string | null; enteredAt: string | null }>> = {};
     for (const row of rows) {
       if (!out[row.studentId]) out[row.studentId] = {};
@@ -1872,30 +1874,9 @@ function courseMonths(joinedOn: string | null, events: ReadonlyMap<string, strin
   return slices;
 }
 
-// The twelve projects run on their own clock, separate from the calendar-month attendance
-// slices: back-to-back 15-calendar-day windows counted from the joining date (Sundays and
-// events included — this is the "Day 1–15, Day 16–30" of the project plan). Project N is
-// cycle N, so stored marks keep their meaning; only the window each one covers comes from
-// here. A project belongs to the calendar month its due date falls in.
-const PROJECT_DAYS = 15;
-
-type ProjectSlot = { cycle: number; start: string; due: string };
-
-// A student who left keeps only the projects that fell due on or before their last day.
-function projectSchedule(joinedOn: string | null, leftOn: string | null = null, plan = standardProjectPlan): ProjectSlot[] {
-  if (!joinedOn) return [];
-  const joined = new Date(`${joinedOn}T00:00:00Z`);
-  if (Number.isNaN(joined.getTime())) return [];
-  return plan.map(({ cycle, endCycle }) => {
-    const start = new Date(joined.getTime() + (cycle - 1) * PROJECT_DAYS * 86_400_000);
-    const due = new Date(joined.getTime() + (endCycle * PROJECT_DAYS - 1) * 86_400_000);
-    return { cycle, start: isoDay(start), due: isoDay(due) };
-  }).filter((slot) => !leftOn || slot.due <= leftOn);
-}
-
 // The projects of one student that fall due in a calendar month ("YYYY-MM").
-function projectsDueIn(joinedOn: string | null, monthKey: string, leftOn: string | null = null): ProjectSlot[] {
-  return projectSchedule(joinedOn, leftOn).filter((slot) => slot.due.slice(0, 7) === monthKey);
+function projectsDueIn(module: Module, joinedOn: string | null, monthKey: string, leftOn: string | null = null) {
+  return projectSchedule(module, joinedOn, leftOn).filter((slot) => slot.due.slice(0, 7) === monthKey);
 }
 
 // Attendance is stored as week-number + mon..sat flags, week 1 being the week the
@@ -1957,26 +1938,29 @@ async function classCancellationFor(module: string, date: string) {
   return record ?? null;
 }
 
-async function buildStudentReport(studentId: string) {
+async function buildStudentReport(studentId: string, teacherModule?: Module) {
+  const moduleKeys = (await studentModuleKeys(studentId)).filter((module) => teacherModule === undefined || module === teacherModule);
+  if (teacherModule !== undefined && moduleKeys.length === 0) return null;
   const [student] = await db
     .select({ dateOfJoining: studentsTable.dateOfJoining, leftOn: studentsTable.leftOn, leftReason: studentsTable.leftReason })
     .from(studentsTable)
     .where(eq(studentsTable.id, studentId))
     .limit(1);
+  if (!student && teacherModule !== undefined) return null;
   const attendanceRows = await db
     .select()
     .from(attendanceTable)
-    .where(eq(attendanceTable.studentId, studentId))
+    .where(and(eq(attendanceTable.studentId, studentId), teacherModule === undefined ? undefined : eq(attendanceTable.module, teacherModule)))
     .orderBy(asc(attendanceTable.week));
   const assessmentRows = await db
     .select()
     .from(assessmentsTable)
-    .where(eq(assessmentsTable.studentId, studentId))
+    .where(and(eq(assessmentsTable.studentId, studentId), teacherModule === undefined ? undefined : eq(assessmentsTable.module, teacherModule)))
     .orderBy(asc(assessmentsTable.cycle));
   const submissionRows = await db
     .select()
     .from(projectSubmissionsTable)
-    .where(eq(projectSubmissionsTable.studentId, studentId))
+    .where(and(eq(projectSubmissionsTable.studentId, studentId), teacherModule === undefined ? undefined : eq(projectSubmissionsTable.module, teacherModule)))
     .orderBy(asc(projectSubmissionsTable.cycle));
 
   const joinedOn = student?.dateOfJoining ?? null;
@@ -1984,19 +1968,18 @@ async function buildStudentReport(studentId: string) {
   const leftOn = student?.leftOn ?? null;
   const slices = courseMonths(joinedOn, events, leftOn);
   const { present: presentOn, leave: leaveOn } = attendanceDatesByModule(joinedOn, attendanceRows);
-  const moduleKeys = await studentModuleKeys(studentId);
   const cancellations = await classCancellationsFor(moduleKeys);
-  const schedule = projectSchedule(joinedOn, leftOn);
+  const schedules = new Map(moduleKeys.map((module) => [module, projectSchedule(module, joinedOn, leftOn)]));
 
   const months = slices.map((slice, sliceIndex) => {
     // Projects sit in the month their due date falls in. A late joiner's last projects
     // fall due after the last attendance month ends, so the last month also takes those
     // rather than letting them disappear from the report.
     const isLast = sliceIndex === slices.length - 1;
-    const dueHere = schedule.filter(
-      (slot) => slot.due >= slice.start && (slot.due <= slice.end || isLast),
-    );
     const perModule = moduleKeys.map((module) => {
+      const dueHere = (schedules.get(module) ?? []).filter(
+        (slot) => slot.due >= slice.start && (slot.due <= slice.end || isLast),
+      );
       const moduleCancellations = cancellations.get(module) ?? new Map<string, string>();
       const moduleDays = slice.days.filter((day) => !moduleCancellations.has(day));
       const presentDates = moduleDays.filter((day) => presentOn.get(day)?.has(module));
@@ -2019,7 +2002,7 @@ async function buildStudentReport(studentId: string) {
         cancelledClasses: slice.days
           .filter((day) => moduleCancellations.has(day))
           .map((day) => ({ date: day, reason: moduleCancellations.get(day)! })),
-        projects: dueHere.map(({ cycle, start, due }) => {
+        projects: dueHere.map(({ project, cycle, name, start, due }) => {
           const record = assessmentRows.find(
             (row) => row.module === module && row.cycle === cycle,
           );
@@ -2027,13 +2010,13 @@ async function buildStudentReport(studentId: string) {
             (row) => row.module === module && row.cycle === cycle,
           );
           return {
-            project: cycle,
+            project,
             cycle,
             start,
             due,
             marks: record?.marks ?? null,
             feedback: record?.feedback ?? null,
-            projectName: record?.projectName ?? null,
+            projectName: record?.projectName ?? (name || null),
             projectLink: submission?.projectLink ?? null,
           };
         }),
@@ -2080,7 +2063,7 @@ async function buildStudentReport(studentId: string) {
     joinedOn,
     courseStart: slices[0]?.start ?? null,
     courseEnd: slices[slices.length - 1]?.end ?? null,
-    projectSchedule: schedule,
+    projectSchedule: schedules.get("ai") ?? schedules.get(moduleKeys[0]) ?? [],
     leftOn,
     leftReason: student?.leftReason ?? null,
     overall: {
@@ -2100,7 +2083,14 @@ router.get(
   ["/admin/students/:id/report", "/teacher/students/:id/report"],
   requireRole("admin", "teacher"),
   async (req, res): Promise<void> => {
-    res.json(await buildStudentReport(String(req.params.id ?? "")));
+    const studentId = String(req.params.id ?? "");
+    const teacherModule = req.auth?.role === "teacher" ? req.auth.module ?? "" : undefined;
+    const report = await buildStudentReport(studentId, teacherModule);
+    if (!report) {
+      res.status(404).json({ error: "Student not found." });
+      return;
+    }
+    res.json(report);
   },
 );
 
@@ -2506,6 +2496,7 @@ router.get(
       .where(
         and(
           eq(assessmentsTable.module, req.auth.module),
+          inArray(assessmentsTable.cycle, projectPlanForModule(req.auth.module).map(({ cycle }) => cycle)),
           isNotNull(assessmentsTable.marks),
         ),
       );
@@ -2780,7 +2771,7 @@ router.get(
     let projectsDue = 0;
     let projectsMarked = 0;
     for (const student of students) {
-      for (const slot of projectsDueIn(student.dateOfJoining, monthKey, student.leftOn)) {
+      for (const slot of projectsDueIn(module, student.dateOfJoining, monthKey, student.leftOn)) {
         projectsDue += 1;
         if (assessments.some((a) => a.studentId === student.id && a.cycle === slot.cycle && a.marks != null)) projectsMarked += 1;
       }
@@ -3009,29 +3000,25 @@ router.get(
       .where(eq(assessmentsTable.studentId, req.auth.studentId))
       .orderBy(asc(assessmentsTable.cycle));
     const report = Object.fromEntries(
-      (await studentModuleKeys(req.auth.studentId)).map((module) => [
-        module,
-        Array.from(
-          { length: Math.max(DEFAULT_CYCLES, ...rows.map((row) => row.cycle)) },
-          (_, index) => {
-            const cycle = index + 1;
-            const found = rows.find(
-              (row) => row.module === module && row.cycle === cycle,
-            );
-            return found
-              ? assessmentView(found)
-              : {
-                  studentId: req.auth?.studentId ?? "",
-                  studentName: "",
-                  module,
-                  cycle,
-                  marks: null,
-                  feedback: null,
-                  enteredAt: null,
-                };
-          },
-        ),
-      ]),
+      (await studentModuleKeys(req.auth.studentId)).map((module) => {
+        const cycles = module === "ai"
+          ? projectPlanForModule(module).map(({ cycle }) => cycle)
+          : Array.from({ length: Math.max(DEFAULT_CYCLES, ...rows.map((row) => row.cycle)) }, (_, index) => index + 1);
+        return [module, cycles.map((cycle) => {
+          const found = rows.find((row) => row.module === module && row.cycle === cycle);
+          return found
+            ? assessmentView(found)
+            : {
+                studentId: req.auth?.studentId ?? "",
+                studentName: "",
+                module,
+                cycle,
+                marks: null,
+                feedback: null,
+                enteredAt: null,
+              };
+        })];
+      }),
     );
     res.json(GetStudentAssessmentReportResponse.parse(report));
   },
@@ -3091,19 +3078,16 @@ function attendancePendingFor(
   return done ? 0 : 1;
 }
 
-// Each project falls due on the last day of its own 15-day window (see projectSchedule).
-// Only projects whose due date has passed count as outstanding. `events` is unused now —
-// project windows are calendar days — but stays in the signature for existing callers.
+// Only projects whose calendar-day submission window has closed count as outstanding.
 function marksPendingFor(
   joinedOn: string | null,
   rows: (typeof assessmentsTable.$inferSelect)[],
   module: Module,
   today: string,
-  _events: ReadonlyMap<string, string> = new Map(),
   leftOn: string | null = null,
 ): number {
   let pending = 0;
-  for (const slot of projectSchedule(joinedOn, leftOn)) {
+  for (const slot of projectSchedule(module, joinedOn, leftOn)) {
     if (today <= slot.due) continue; // not due yet
     const record = rows.find((row) => row.module === module && row.cycle === slot.cycle);
     if (record?.marks == null) pending += 1;
@@ -3156,7 +3140,7 @@ async function buildStatus(scope: readonly Module[]): Promise<StatusPayload> {
         isEventToday,
         cancelledToday.has(module),
       );
-      marksPending += marksPendingFor(student.dateOfJoining, ownAssessments, module, today, events, student.leftOn);
+      marksPending += marksPendingFor(student.dateOfJoining, ownAssessments, module, today, student.leftOn);
     }
     payload.pendingAttendance[student.id] = attendancePending;
     payload.pendingMarks[student.id] = marksPending;
@@ -3243,7 +3227,7 @@ async function buildDayStatus(module: Module, date: Date, branchId?: number | nu
     const inCourse = courseMonths(student.dateOfJoining, events, student.leftOn)
       .some((slice) => iso >= slice.start && iso <= slice.end);
     if (inCourse) {
-      const due = marksPendingFor(student.dateOfJoining, assessmentRows, module, iso, events, student.leftOn);
+      const due = marksPendingFor(student.dateOfJoining, assessmentRows, module, iso, student.leftOn);
       if (due === 0) result.assessmentMarked += 1;
       else result.assessmentPending += due;
     }
@@ -4147,10 +4131,8 @@ router.get(
 // student side — the link may point at any platform (GitHub, Drive, a deployed site, a
 // Figma file), which is why it is validated as a URL rather than stored as an attachment.
 //
-// The course has twelve projects: two a month across six months, numbered
-// cycle = (month - 1) * 2 + project, so the student has to say which one they are
-// submitting rather than the server guessing.
-const PROJECT_CYCLES = 12;
+// A previously submitted link can still be deleted by its original stored cycle.
+const PROJECT_CYCLES = projectPlanForModule(null).length;
 const PROJECT_NAME_MAX = 100;
 const PROJECT_LINK_MAX = 500;
 
@@ -4181,7 +4163,7 @@ router.post(
     const cycle = typeof body.cycle === "number" ? body.cycle : Number(body.cycle);
     const name = typeof body.projectName === "string" ? body.projectName.trim() : "";
 
-    if (!module || !Number.isInteger(cycle) || cycle < 1 || cycle > PROJECT_CYCLES) {
+    if (!module || !projectPlanForModule(module).some((entry) => entry.cycle === cycle)) {
       res.status(400).json({ error: "Choose which of your projects this is." });
       return;
     }
@@ -4276,15 +4258,9 @@ router.delete(
       res.status(401).json({ error: "Student session not found." });
       return;
     }
-    // module/cycle may arrive in the JSON body or the query string. A DELETE body is not
-    // guaranteed to survive every proxy (the Vercel rewrite sits in front of this API), so
-    // the client sends both and the query string is the fallback.
-    const body = (req.body ?? {}) as { module?: unknown; cycle?: unknown };
-    const query = req.query as { module?: unknown; cycle?: unknown };
-    const rawModule = typeof body.module === "string" ? body.module : query.module;
-    const rawCycle = body.cycle ?? query.cycle;
-    const module = typeof rawModule === "string" ? rawModule : "";
-    const cycle = typeof rawCycle === "number" ? rawCycle : Number(rawCycle);
+    const body = req.body as { module?: unknown; cycle?: unknown };
+    const module = typeof body.module === "string" ? body.module : "";
+    const cycle = typeof body.cycle === "number" ? body.cycle : Number(body.cycle);
 
     if (!module || !Number.isInteger(cycle) || cycle < 1 || cycle > PROJECT_CYCLES) {
       res.status(400).json({ error: "Choose which of your projects this is." });
@@ -4989,7 +4965,11 @@ router.get(
       const assessRows = await db
         .selectDistinct({ studentId: assessmentsTable.studentId })
         .from(assessmentsTable)
-        .where(and(eq(assessmentsTable.module, mod.id), isNotNull(assessmentsTable.marks)));
+        .where(and(
+          eq(assessmentsTable.module, mod.id),
+          inArray(assessmentsTable.cycle, projectPlanForModule(mod.id).map(({ cycle }) => cycle)),
+          isNotNull(assessmentsTable.marks),
+        ));
       for (const row of attenRows) attendanceTouched.add(row.studentId);
       for (const row of assessRows) assessmentTouched.add(row.studentId);
       perModule.push({
@@ -5885,9 +5865,7 @@ function noticeExcerpt(text: string): string {
 }
 
 export async function runAutoProjectReminders(): Promise<{ created: number; skipped: number; date: string }> {
-  const today = new Date();
-  const todayIso = today.toISOString().slice(0, 10);
-  const todayMs = Date.parse(`${todayIso}T00:00:00Z`);
+  const todayIso = isoDay(new Date());
 
   const students = await db
     .select({
@@ -5921,36 +5899,32 @@ export async function runAutoProjectReminders(): Promise<{ created: number; skip
       continue;
     }
 
-    const joinIso = String(student.dateOfJoining).slice(0, 10);
-    const joinMs = Date.parse(`${joinIso}T00:00:00Z`);
-    if (Number.isNaN(joinMs)) {
-      skippedCount++;
-      continue;
-    }
-    const diffDays = Math.round((todayMs - joinMs) / 86400000);
-    const cycleNumber = Math.floor(diffDays / 15) + 1;
-    // Before admission, or past the twelve-project course.
-    if (diffDays < 0 || cycleNumber > 12) {
-      skippedCount++;
-      continue;
-    }
-
     const studentModules = allModules.filter((m) => m.branchId === student.branchId);
     if (studentModules.length === 0) {
       skippedCount++;
       continue;
     }
 
+    let hasCurrentProject = false;
     for (const mod of studentModules) {
-      const reminderName = `Auto: Project ${cycleNumber} Reminder`;
-      const month = Math.ceil(cycleNumber / 2);
-      const projectInMonth = cycleNumber % 2 === 1 ? 1 : 2;
-      const title = `Project ${cycleNumber} — ${mod.name} (Month ${month}, Project ${projectInMonth})`;
+      const slot = projectSchedule(mod.id, student.dateOfJoining, student.leftOn)
+        .find(({ start, due }) => start <= todayIso && todayIso <= due);
+      if (!slot) continue;
+      hasCurrentProject = true;
+
+      const { project, cycle, name, due } = slot;
+      const legacyReminderName = `Auto: Project ${cycle} Reminder`;
+      // Keep the old cycle-based reminder identifiable while displaying the new project number.
+      const reminderName = project === cycle ? legacyReminderName : `Auto: Project ${project} Reminder (AI plan)`;
+      const month = Math.ceil(cycle / 2);
+      const projectInMonth = cycle % 2 === 1 ? 1 : 2;
+      const title = mod.id === "ai"
+        ? `Project ${project} — ${mod.name}`
+        : `Project ${project} — ${mod.name} (Month ${month}, Project ${projectInMonth})`;
       const documentText = moduleDocuments.get(mod.id) ?? { plan: "", guidelines: "" };
-      const projectDetails = projectSection(documentText.plan, cycleNumber);
-      const projectGuidelines = projectSection(documentText.guidelines, cycleNumber);
-      const projectName = projectNameFromPlan(documentText.plan, cycleNumber);
-      const dueDate = new Date(joinMs + cycleNumber * 15 * 86400000).toISOString().slice(0, 10);
+      const projectDetails = projectSection(documentText.plan, project);
+      const projectGuidelines = projectSection(documentText.guidelines, project);
+      const projectName = name || projectNameFromPlan(documentText.plan, project);
       const body = [
         `Hi ${student.fullName},`,
         "",
@@ -5962,26 +5936,27 @@ export async function runAutoProjectReminders(): Promise<{ created: number; skip
         "Simple guidelines:",
         projectGuidelines ? noticeExcerpt(projectGuidelines) : `The ${mod.name} guidelines PDF is not uploaded yet.`,
         "",
-        `Please submit by ${dueDate}. Add your project link in Student Portal > Project.`,
+        `Please submit by ${due}. Add your project link in Student Portal > Project.`,
       ].join("\n");
       const existing = await db
-        .select({ id: announcementsTable.id, body: announcementsTable.body, title: announcementsTable.title, studentId: announcementsTable.studentId })
+        .select({ id: announcementsTable.id, body: announcementsTable.body, title: announcementsTable.title, studentId: announcementsTable.studentId, authorName: announcementsTable.authorName })
         .from(announcementsTable)
         .where(
           and(
             eq(announcementsTable.module, mod.id),
-            eq(announcementsTable.authorName, reminderName),
+            inArray(announcementsTable.authorName, [...new Set([reminderName, legacyReminderName])]),
           ),
         )
         ;
-      const existingForStudent = existing.find((row) =>
+      const forStudent = existing.filter((row) =>
         row.studentId === student.id || (row.studentId == null && row.body.startsWith(`Hi ${student.fullName},`)),
       );
+      const existingForStudent = forStudent.find((row) => row.authorName === reminderName) ?? forStudent[0];
       if (existingForStudent) {
-        if (existingForStudent.body !== body || existingForStudent.title !== title || existingForStudent.studentId !== student.id) {
+        if (existingForStudent.body !== body || existingForStudent.title !== title || existingForStudent.studentId !== student.id || existingForStudent.authorName !== reminderName) {
           await db
             .update(announcementsTable)
-            .set({ title, body, studentId: student.id, updatedAt: new Date() })
+            .set({ title, body, authorName: reminderName, studentId: student.id, updatedAt: new Date() })
             .where(eq(announcementsTable.id, existingForStudent.id));
         }
         continue;
@@ -5999,6 +5974,7 @@ export async function runAutoProjectReminders(): Promise<{ created: number; skip
       });
       createdCount++;
     }
+    if (!hasCurrentProject) skippedCount++;
   }
 
   return { created: createdCount, skipped: skippedCount, date: todayIso };
@@ -6625,7 +6601,7 @@ router.get(
     let projectsDue = 0;
     let projectsMarked = 0;
     for (const student of branchStudents) {
-      for (const slot of projectsDueIn(student.dateOfJoining, monthKey, student.leftOn)) {
+      for (const slot of projectsDueIn(module, student.dateOfJoining, monthKey, student.leftOn)) {
         projectsDue += 1;
         if (assessments.some((a) => a.studentId === student.id && a.cycle === slot.cycle && a.marks != null)) projectsMarked += 1;
       }

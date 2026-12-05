@@ -1,4 +1,4 @@
-import { aiProjectPlan, standardProjectPlan } from '../../api-server/src/lib/project-plan';
+import { projectLabel as formatProjectLabel, projectPlanForModule, projectSchedule } from '../../api-server/src/lib/project-plan';
 import { createPortal } from 'react-dom';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import {
@@ -1445,7 +1445,7 @@ function AdminModuleReportPage({ branchId }: { branchId?: number }) {
         <h2 className="mt-1 font-display text-2xl font-bold">Project marks</h2>
         <p className="mt-2 text-sm text-muted-foreground">Pick a month and a project to see how many students have it due then, and how many are marked.</p>
       </div>
-      <ProjectMarksCard urlFor={(month) => `/api/admin/modules/${moduleKey}/assessments/month?month=${month}${branchId != null ? `&branchId=${branchId}` : ''}`} testId="card-marks-status" />
+      <ProjectMarksCard module={moduleKey} urlFor={(month) => `/api/admin/modules/${moduleKey}/assessments/month?month=${month}${branchId != null ? `&branchId=${branchId}` : ''}`} testId="card-marks-status" />
     </section>
   </>;
 }
@@ -1674,7 +1674,7 @@ function ModuleStatusSection({ moduleKey, branchId }: { moduleKey: Module; branc
       <DayStatusCard monthKey={monthKey} moduleKey={moduleKey} scope="admin" label="Attendance" icon={CalendarCheck2} testId="status-attendance" branchId={branchId} />
     </div>
     <div className="mt-4">
-      <ProjectMarksCard urlFor={(month) => `/api/admin/modules/${moduleKey}/assessments/month?month=${month}${branchId != null ? `&branchId=${branchId}` : ''}`} testId="status-assessment" />
+      <ProjectMarksCard module={moduleKey} urlFor={(month) => `/api/admin/modules/${moduleKey}/assessments/month?month=${month}${branchId != null ? `&branchId=${branchId}` : ''}`} testId="status-assessment" />
     </div>
   </section>;
 }
@@ -1810,29 +1810,29 @@ function DayStatusCard({ monthKey, moduleKey, scope, label, icon: Icon, testId, 
 // The module desk's marks card: just the Month + Project pickers (the same ones as Mark
 // Assessment) and a jump to the marking page. The user cut the "up to date / past due /
 // this month" summary lines that used to sit above the pickers.
-function MarksStatusCard() {
-  return <ProjectMarksCard urlFor={(month) => `/api/teacher/assessments/month?month=${month}`} markHref="/teacher/assessment" testId="card-assessments" />;
+function MarksStatusCard({ module }: { module?: Module | null }) {
+  return <ProjectMarksCard module={module} urlFor={(month) => `/api/teacher/assessments/month?month=${month}`} markHref="/teacher/assessment" testId="card-assessments" />;
 }
 
 // The project-marks card used on the module desk and on the admin / branch module pages:
 // Month + Project pickers that say how many students of that project are marked. `urlFor`
 // picks the right API for the portal; `markHref` adds a "Mark now" link (teacher only).
-function ProjectMarksCard({ urlFor, markHref, testId }: { urlFor: (month: string) => string; markHref?: string; testId: string }) {
+function ProjectMarksCard({ module, urlFor, markHref, testId }: { module?: Module | null; urlFor: (month: string) => string; markHref?: string; testId: string }) {
   return <div className="rounded-xl border border-border bg-card p-5" data-testid={testId}>
     <div className="flex items-center justify-between">
       <span className="grid h-9 w-9 place-items-center rounded-lg bg-muted text-primary"><ClipboardCheck size={17} /></span>
       <span className="font-mono-ui text-[10px] uppercase tracking-wider text-muted-foreground">Project marks</span>
     </div>
-    <DeskProjectPicker urlFor={urlFor} />
+    <DeskProjectPicker key={module} module={module} urlFor={urlFor} />
     {markHref && <Link href={markHref} className="mt-4 inline-flex items-center gap-1.5 text-sm font-semibold text-primary hover:underline" data-testid="link-mark-now">Mark now <ArrowRight size={14} /></Link>}
   </div>;
 }
 
 // The same Month + Project pickers as Mark Assessment, on the desk: pick both and it says
 // how many of that project's students (due in that month) are marked and how many are left.
-function DeskProjectPicker({ urlFor }: { urlFor: (month: string) => string }) {
+function DeskProjectPicker({ module, urlFor }: { module?: Module | null; urlFor: (month: string) => string }) {
   const [monthKey, setMonthKey] = useState('');
-  const [project, setProject] = useState<'' | number>('');
+  const [cycle, setCycle] = useState<'' | number>('');
   const [months, setMonths] = useState<string[]>([]);
   const [rows, setRows] = useState<AssessmentMonthRow[] | null>(null);
   useEffect(() => {
@@ -1847,8 +1847,10 @@ function DeskProjectPicker({ urlFor }: { urlFor: (month: string) => string }) {
     // urlFor is rebuilt every render; the URL string itself is what should trigger a reload.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [urlFor(monthKey || todayIso().slice(0, 7))]);
-  const ready = monthKey !== '' && project !== '';
-  const picked = ready && rows ? rows.filter((row) => row.cycle === project) : [];
+  const plan = projectPlanForModule(module);
+  const selectedProject = plan.find((entry) => entry.cycle === cycle);
+  const ready = monthKey !== '' && selectedProject !== undefined;
+  const picked = ready && rows ? rows.filter((row) => row.cycle === cycle) : [];
   const marked = picked.filter((row) => row.marks != null).length;
   const left = picked.length - marked;
   const percent = picked.length === 0 ? 0 : Math.round((marked / picked.length) * 100);
@@ -1862,20 +1864,20 @@ function DeskProjectPicker({ urlFor }: { urlFor: (month: string) => string }) {
           </SelectContent>
         </Select>
       </label>
-      <label className="grid gap-1 text-xs font-medium">Project
-        <Select value={project === '' ? undefined : String(project)} onValueChange={(value) => setProject(Number(value))}>
-          <SelectTrigger className="h-8 w-40 bg-card text-sm" data-testid="desk-select-project"><SelectValue placeholder="Select project" /></SelectTrigger>
+      <label className="grid min-w-0 max-w-full gap-1 text-xs font-medium">Project
+        <Select value={cycle === '' ? undefined : String(cycle)} onValueChange={(value) => setCycle(Number(value))}>
+          <SelectTrigger className="h-8 w-64 max-w-full bg-card text-sm" data-testid="desk-select-project"><SelectValue placeholder="Select project" /></SelectTrigger>
           <SelectContent side="bottom" avoidCollisions={false} className="max-h-72">
-            {Array.from({ length: 12 }, (_, i) => i + 1).map((p) => <SelectItem key={p} value={String(p)}>Project {p}</SelectItem>)}
+            {plan.map((entry) => <SelectItem key={entry.cycle} value={String(entry.cycle)}>{formatProjectLabel(entry)}</SelectItem>)}
           </SelectContent>
         </Select>
       </label>
     </div>
     {!ready ? <p className="mt-2 text-xs text-muted-foreground">Select a month and a project to see how many students are marked.</p>
       : rows == null ? <div className="mt-3 h-10 animate-pulse rounded bg-muted" />
-      : picked.length === 0 ? <p className="mt-2 text-sm text-muted-foreground" data-testid="desk-project-result">No student has Project {project} due in {monthNameFromKey(monthKey)}.</p>
+      : picked.length === 0 ? <p className="mt-2 text-sm text-muted-foreground" data-testid="desk-project-result">No student has {formatProjectLabel(selectedProject)} due in {monthNameFromKey(monthKey)}.</p>
       : <div className="mt-3" data-testid="desk-project-result">
-        <p className="text-sm font-semibold">Project {project} · {monthNameFromKey(monthKey)}: {picked.length} student{picked.length === 1 ? '' : 's'}</p>
+        <p className="text-sm font-semibold">{formatProjectLabel(selectedProject)} · {monthNameFromKey(monthKey)}: {picked.length} student{picked.length === 1 ? '' : 's'}</p>
         <div className="mt-2 h-2 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-accent transition-all" style={{ width: `${percent}%` }} /></div>
         <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs">
           <span className="inline-flex items-center gap-1.5 font-semibold text-primary"><Check size={13} /> {marked} marked</span>
@@ -1913,7 +1915,7 @@ function TeacherPage({ user }: { user: CurrentUser }) {
         <Link href="/teacher/students" className="mt-4 inline-flex items-center gap-1.5 text-sm font-semibold text-primary hover:underline" data-testid="link-desk-student-list">View student list <ArrowRight size={14} /></Link>
       </div>
       {/* Month + Project picker for project marks. */}
-      <MarksStatusCard />
+      <MarksStatusCard module={user.module} />
     </div>
     {/* Attendance gets the full width underneath: it is the card that moves day by day, so
         it has room for the date and all four buckets side by side. */}
@@ -2988,10 +2990,8 @@ function TeacherStudentListPage({ user }: { user: CurrentUser }) {
   </>;
 }
 
-// `project` is the project number 1-12 (= cycle). start/due are its own 15-day window,
-// counted from the joining date; a month lists the projects whose due date falls in it.
+// `project` is the visible number. `cycle` is the stored key for marks and submissions.
 type ProjectMark = { project: number; cycle: number; start?: string; due?: string; marks: number | null; feedback: string | null; projectName: string | null; projectLink: string | null };
-type ProjectSlot = { cycle: number; start: string; due: string };
 // One row of GET /teacher/assessments/month: a student's project due in that month.
 type AssessmentMonthRow = { studentId: string; fullName: string; fathersName: string | null; dateOfJoining: string | null; cycle: number; start: string; due: string; marks: number | null; feedback: string | null; projectName: string | null; submittedName: string | null; projectLink: string | null };
 
@@ -3011,7 +3011,7 @@ type StudentReport = {
   joinedOn: string | null;
   courseStart: string | null;
   courseEnd: string | null;
-  projectSchedule?: ProjectSlot[];
+  leftOn?: string | null;
   overall: { present: number; absent: number; total: number; percentage: number };
   months: ReportMonth[];
 };
@@ -3107,7 +3107,7 @@ function MonthlyProgress({ report, compact = false, moduleFilter, classTestsUrl 
   const leaveDates = scoped ? (scoped.leaveDates ?? []) : (selected.leaveDates ?? []);
 const scopeLabel = moduleFilter ? moduleNames[moduleFilter] : null;
   const eventCount = selected.events?.length ?? 0;
-  // Class tests are not part of the twelve project cycles, so they live on their own
+  // Class tests are separate from the project plan, so they live on their own
   // page. The icon next to the month picker opens that page from anywhere in the
   // student record, so a student never has to hunt for it in the navigation.
   const [classTestsOpen, setClassTestsOpen] = useState(false);
@@ -3200,7 +3200,7 @@ const scopeLabel = moduleFilter ? moduleNames[moduleFilter] : null;
         <div>
           <p className="text-xs font-semibold text-primary">Assessments{scopeLabel ? ` · ${scopeLabel}` : ''}</p>
           <h2 className={`mt-1 font-display font-bold ${compact ? 'text-xl' : 'text-2xl'}`}>Project marks — {calendarMonthName(selected.start, `Month ${selected.month}`)}</h2>
-          <p className="mt-1 text-xs text-muted-foreground">Each project runs 15 days from the joining date; this lists the projects due in {calendarMonthName(selected.start, `Month ${selected.month}`)}.</p>
+          <p className="mt-1 text-xs text-muted-foreground">Projects are listed by the end of their submission window.</p>
         </div>
         <div className="flex items-center gap-2">
           {/* Same height, one line: the "Month N" options already say what the box is. */}
@@ -3912,16 +3912,12 @@ function StudentProjectPage() {
   };
 
   const { report: scheduleReport } = useStudentReport('/api/student/monthly');
-  const schedule = scheduleReport?.projectSchedule ?? [];
   const getProjectOptions = (module: Module) => {
-    const plan = module === 'ai' ? aiProjectPlan : standardProjectPlan;
-    return plan.map(({ cycle, endCycle, name }, index) => ({
-      cycle,
-      project: index + 1,
-      name,
-      start: schedule.find((slot) => slot.cycle === cycle)?.start,
-      due: schedule.find((slot) => slot.cycle === endCycle)?.due,
-    }));
+    const schedule = projectSchedule(module, scheduleReport?.joinedOn ?? null, scheduleReport?.leftOn);
+    return projectPlanForModule(module).map((entry) => {
+      const slot = schedule.find(({ cycle }) => cycle === entry.cycle);
+      return { ...entry, start: slot?.start, due: slot?.due };
+    });
   };
   const getProjectLabel = ({ project, name, start, due }: ReturnType<typeof getProjectOptions>[number]) => {
     const window = start && due ? ` · ${projectWindow({ start, due })}` : '';
@@ -4353,7 +4349,7 @@ function CourseDocumentsPage({ user, scope }: { user: CurrentUser; scope: 'admin
 function StudentPage({ user }: { user: CurrentUser }) {
   const { report, failed } = useStudentReport('/api/student/monthly');
   return <>
-    <PageHeader kicker="Student / personal record" title={`Hello, ${user.displayName.split(' ')[0]}.`} detail="Your attendance month by month, and the marks for both projects in every module." action={<div className="flex items-center gap-3 rounded-lg border border-border bg-card px-3 py-2"><span className="grid h-8 w-8 place-items-center rounded-full bg-accent font-bold text-primary">{initials(user.displayName)}</span><span className="text-xs font-semibold">{user.studentId ?? 'Student'}</span></div>} />
+    <PageHeader kicker="Student / personal record" title={`Hello, ${user.displayName.split(' ')[0]}.`} detail="Your attendance month by month and project marks for each module." action={<div className="flex items-center gap-3 rounded-lg border border-border bg-card px-3 py-2"><span className="grid h-8 w-8 place-items-center rounded-full bg-accent font-bold text-primary">{initials(user.displayName)}</span><span className="text-xs font-semibold">{user.studentId ?? 'Student'}</span></div>} />
     {failed ? <ErrorState />
       : !report ? <div className="grid gap-4"><div className="h-40 animate-pulse rounded-xl bg-muted" /><div className="h-64 animate-pulse rounded-xl bg-muted" /></div>
       : <>
@@ -6259,7 +6255,7 @@ function BranchModuleStatusSection({ moduleKey }: { moduleKey: Module }) {
       <DayStatusCard monthKey={monthKey} moduleKey={moduleKey} scope="branch" label="Attendance" icon={CalendarCheck2} testId="status-attendance" />
     </div>
     <div className="mt-4">
-      <ProjectMarksCard urlFor={(month) => `/api/branch/modules/${moduleKey}/assessments/month?month=${month}`} testId="status-assessment" />
+      <ProjectMarksCard module={moduleKey} urlFor={(month) => `/api/branch/modules/${moduleKey}/assessments/month?month=${month}`} testId="status-assessment" />
     </div>
   </section>;
 }
@@ -6299,7 +6295,7 @@ function BranchModuleReportPage() {
         <h2 className="mt-1 font-display text-2xl font-bold">Project marks</h2>
         <p className="mt-2 text-sm text-muted-foreground">Pick a month and a project to see how many students have it due then, and how many are marked.</p>
       </div>
-      <ProjectMarksCard urlFor={(month) => `/api/branch/modules/${moduleKey}/assessments/month?month=${month}`} testId="card-marks-status" />
+      <ProjectMarksCard module={moduleKey} urlFor={(month) => `/api/branch/modules/${moduleKey}/assessments/month?month=${month}`} testId="card-marks-status" />
     </section>
   </>;
 }
@@ -6463,9 +6459,9 @@ function AssessmentRegisterPage({ user }: { user: CurrentUser }) {
   }, [monthKey, load]);
 
   const isAi = user.module === 'ai';
-  const allProjects = (isAi ? aiProjectPlan : standardProjectPlan).map(({ cycle, name }, index) => ({
-    cycle,
-    label: `Project ${index + 1}${name ? ` (${name})` : ''}`,
+  const allProjects = projectPlanForModule(user.module).map((entry) => ({
+    cycle: entry.cycle,
+    label: formatProjectLabel(entry),
   }));
   const labelForCycle = (cycle: number) =>
     allProjects.find((project) => project.cycle === cycle)?.label ?? `Project ${cycle}`;
