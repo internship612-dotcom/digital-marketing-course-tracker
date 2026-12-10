@@ -1393,7 +1393,7 @@ router.get(
       )
       .orderBy(asc(assessmentsTable.cycle));
     const byCycle = Object.fromEntries(
-      projectPlanForModule(req.auth.module).map(({ cycle }) => {
+      projectPlanForModule(req.auth.module, rows.some(({ cycle }) => cycle === 12)).map(({ cycle }) => {
         const found = rows.find((r) => r.cycle === cycle);
         return [cycle, found ? assessmentView(found, student.fullName) : { cycle, marks: null, feedback: null, projectName: null, enteredAt: null }];
       }),
@@ -1453,7 +1453,10 @@ async function assessmentMonth(module: string, monthKey: string, branchId: numbe
     projectLink: string | null;
   }> = [];
   for (const student of students) {
-    for (const slot of projectSchedule(module, student.dateOfJoining, student.leftOn)) {
+    const hasPreviousProject = module === "dm" && [assessments, submissions].some((records) =>
+      records.some((row) => row.studentId === student.id && row.cycle === 12),
+    );
+    for (const slot of projectSchedule(module, student.dateOfJoining, student.leftOn, hasPreviousProject)) {
       monthKeys.add(slot.due.slice(0, 7));
       if (slot.due.slice(0, 7) !== monthKey) continue;
       const record = assessments.find((a) => a.studentId === student.id && a.cycle === slot.cycle);
@@ -1544,7 +1547,7 @@ router.get(
       .from(assessmentsTable)
       .where(and(
         eq(assessmentsTable.module, req.auth.module),
-        inArray(assessmentsTable.cycle, projectPlanForModule(req.auth.module).map(({ cycle }) => cycle)),
+        inArray(assessmentsTable.cycle, projectPlanForModule(req.auth.module, true).map(({ cycle }) => cycle)),
       ));
     const out: Record<string, Record<number, { marks: number | null; feedback: string | null; projectName: string | null; enteredAt: string | null }>> = {};
     for (const row of rows) {
@@ -1969,7 +1972,10 @@ async function buildStudentReport(studentId: string, teacherModule?: Module) {
   const slices = courseMonths(joinedOn, events, leftOn);
   const { present: presentOn, leave: leaveOn } = attendanceDatesByModule(joinedOn, attendanceRows);
   const cancellations = await classCancellationsFor(moduleKeys);
-  const schedules = new Map(moduleKeys.map((module) => [module, projectSchedule(module, joinedOn, leftOn)]));
+  const hasPreviousDigitalMarketingProject = [assessmentRows, submissionRows].some((records) =>
+    records.some((row) => row.module === "dm" && row.cycle === 12),
+  );
+  const schedules = new Map(moduleKeys.map((module) => [module, projectSchedule(module, joinedOn, leftOn, hasPreviousDigitalMarketingProject)]));
 
   // A late joiner's submission windows can run past the last attendance month.
   const reportSlices: Array<CourseMonth & { assessmentOnly?: boolean }> = [...slices];
@@ -2028,7 +2034,7 @@ async function buildStudentReport(studentId: string, teacherModule?: Module) {
             due,
             marks: record?.marks ?? null,
             feedback: record?.feedback ?? null,
-            projectName: record?.projectName ?? (name || null),
+            projectName: module === "dm" && name ? name : record?.projectName ?? (name || null),
             projectLink: submission?.projectLink ?? null,
           };
         }),
@@ -3014,8 +3020,10 @@ router.get(
       .orderBy(asc(assessmentsTable.cycle));
     const report = Object.fromEntries(
       (await studentModuleKeys(req.auth.studentId)).map((module) => {
-        const cycles = module === "ai"
-          ? projectPlanForModule(module).map(({ cycle }) => cycle)
+        const usesNamedPlan = module === "ai" || module === "dm";
+        const hasPreviousProject = rows.some((row) => row.module === module && row.cycle === 12);
+        const cycles = usesNamedPlan
+          ? projectPlanForModule(module, hasPreviousProject).map(({ cycle }) => cycle)
           : Array.from({ length: Math.max(DEFAULT_CYCLES, ...rows.map((row) => row.cycle)) }, (_, index) => index + 1);
         return [module, cycles.map((cycle) => {
           const found = rows.find((row) => row.module === module && row.cycle === cycle);

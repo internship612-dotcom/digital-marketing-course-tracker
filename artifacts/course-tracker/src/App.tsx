@@ -1867,7 +1867,7 @@ function DeskProjectPicker({ module, urlFor }: { module?: Module | null; urlFor:
       <label className="grid min-w-0 max-w-full gap-1 text-xs font-medium">Project
         <Select value={cycle === '' ? undefined : String(cycle)} onValueChange={(value) => setCycle(Number(value))}>
           <SelectTrigger className="h-8 w-64 max-w-full bg-card text-sm" data-testid="desk-select-project"><SelectValue placeholder="Select project" /></SelectTrigger>
-          <SelectContent side="bottom" avoidCollisions={false} className="max-h-72">
+          <SelectContent side="bottom" avoidCollisions={false} className={module === 'dm' ? "max-h-72 max-w-[calc(100vw-2rem)]" : "max-h-72"}>
             {plan.map((entry) => <SelectItem key={entry.cycle} value={String(entry.cycle)}>{formatProjectLabel(entry)}</SelectItem>)}
           </SelectContent>
         </Select>
@@ -3219,7 +3219,7 @@ const scopeLabel = moduleFilter ? moduleNames[moduleFilter] : null;
           <div className="mt-3 grid gap-2">
             {item.projects.length === 0 && <p className="text-xs text-muted-foreground" data-testid={`no-projects-${item.module}`}>No project falls due this month.</p>}
             {item.projects.map((project) => <div key={project.project} className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between gap-2 text-sm">
-              <span className="min-w-0 text-muted-foreground">Project {project.project}{project.due ? <span className="ml-1 text-xs">· {projectWindow(project)}</span> : null}{project.projectName ? <span className="block truncate text-xs font-medium text-foreground">{project.projectName}</span> : null}</span>
+              <span className="min-w-0 text-muted-foreground">Project {project.project}{project.due ? <span className="ml-1 text-xs">· {projectWindow(project)}</span> : null}{project.projectName ? <span className={`block text-xs font-medium text-foreground ${item.module === 'dm' ? 'break-words' : 'truncate'}`}>{project.projectName}</span> : null}</span>
               <div className="flex items-center gap-2">
                 {project.marks == null
                   ? <span className="rounded-md bg-muted px-2 py-1 text-xs text-muted-foreground">Not marked</span>
@@ -4054,7 +4054,7 @@ Uploaded Projects
                 <SelectTrigger id="project-cycle">
                   <SelectValue placeholder="Select project" />
                 </SelectTrigger>
-                <SelectContent>
+                <SelectContent className={openDialog?.module === 'dm' ? 'max-w-[calc(100vw-2rem)]' : undefined}>
                   {projectOptions.map((option) => (
                     <SelectItem key={option.cycle} value={String(option.cycle)}>
                       {getProjectLabel(option)}
@@ -6462,12 +6462,19 @@ function AssessmentRegisterPage({ user }: { user: CurrentUser }) {
   }, [monthKey, load]);
 
   const isAi = user.module === 'ai';
-  const allProjects = projectPlanForModule(user.module).map((entry) => ({
+  const isDigitalMarketing = user.module === 'dm';
+  const projectPlan = projectPlanForModule(user.module);
+  const allProjects = projectPlan.map((entry) => ({
     cycle: entry.cycle,
     label: formatProjectLabel(entry),
   }));
+  const previousProject = isDigitalMarketing ? projectPlanForModule(user.module, true).at(-1) : undefined;
   const labelForCycle = (cycle: number) =>
-    allProjects.find((project) => project.cycle === cycle)?.label ?? `Project ${cycle}`;
+    allProjects.find((project) => project.cycle === cycle)?.label
+    ?? (previousProject?.cycle === cycle ? formatProjectLabel(previousProject) : `Project ${cycle}`);
+  const durationNote = isDigitalMarketing
+    ? "Projects 1–10 run for 15 days. Project 11 runs for 30 days."
+    : isAi ? "Projects 4 and 5 run for 30 days. Other projects run for 15 days." : "Every project runs 15 days from the student's joining date.";
 
   const all = students.data ?? [];
   const query = search.trim().toLowerCase();
@@ -6640,8 +6647,8 @@ finally { setDeletingId(''); setSaving(''); }
         </label>
         <label className="grid gap-1.5 text-sm font-medium">Project
           <Select value={projectFilter === '' ? undefined : String(projectFilter)} onValueChange={(value) => setProjectFilter(Number(value))}>
-            <SelectTrigger className={isAi ? "h-9 w-72 max-w-[80vw] bg-card" : "h-9 w-48 bg-card"} data-testid="select-assessment-project"><SelectValue placeholder="Select project" /></SelectTrigger>
-            <SelectContent side="bottom" avoidCollisions={false} className="max-h-72">
+            <SelectTrigger className={isAi || isDigitalMarketing ? "h-9 w-72 max-w-[80vw] bg-card" : "h-9 w-48 bg-card"} data-testid="select-assessment-project"><SelectValue placeholder="Select project" /></SelectTrigger>
+            <SelectContent side="bottom" avoidCollisions={false} className={isDigitalMarketing ? "max-h-72 max-w-[calc(100vw-2rem)]" : "max-h-72"}>
               <SelectItem value="0">All projects{monthKey !== '' ? ` (${monthRows.length})` : ''}</SelectItem>
               {allProjects.map(({ cycle, label }) => (
                 <SelectItem key={cycle} value={String(cycle)}>
@@ -6661,7 +6668,7 @@ finally { setDeletingId(''); setSaving(''); }
         {([['all', `All (${projectRows.length})`], ['uploaded', `Uploaded (${uploadedCount})`], ['not-uploaded', `Not uploaded (${notUploadedCount})`]] as const).map(([value, label]) =>
           <Button key={value} type="button" size="sm" variant={uploadFilter === value ? 'default' : 'outline'} className="h-8" onClick={() => setUploadFilter(value)} data-testid={`button-upload-filter-${value}`}>{label}</Button>)}
       </div>}
-      <p className="mt-3 text-xs text-muted-foreground">{isAi ? "Projects 4 and 5 run for 30 days. Other projects run for 15 days." : "Every project runs 15 days from the student's joining date."} Projects are listed in the month they fall due. A blank marks box saves as 'not marked' — after saving you get an Edit button on that row.</p>
+      <p className="mt-3 text-xs text-muted-foreground">{durationNote} Projects are listed in the month they fall due. A blank marks box saves as 'not marked' — after saving you get an Edit button on that row.</p>
     </section>
 
     {!ready && <p className="mt-5 rounded-xl border border-border bg-muted/40 px-4 py-3 text-sm text-muted-foreground" data-testid="status-assessment-pick">Select a month and a project to see the students.</p>}
@@ -6704,7 +6711,7 @@ finally { setDeletingId(''); setSaving(''); }
                   <td className="py-2 pr-3">
                     <Link href={`/teacher/students/${student.id}`} className="font-semibold hover:underline">{student.fullName}</Link>
                   </td>
-                  <td className="py-2 pr-3 whitespace-nowrap" data-testid={`project-slot-${key}`}>
+                  <td className={`py-2 pr-3 ${isDigitalMarketing ? 'min-w-52 max-w-72' : 'whitespace-nowrap'}`} data-testid={`project-slot-${key}`}>
                     <span className="font-semibold">{labelForCycle(entry.cycle)}</span>
                     <span className="block text-xs text-muted-foreground">{projectWindow(entry)}{overdue ? "" : " · not due yet"}</span>
                   </td>
