@@ -1036,36 +1036,26 @@ async function classTestsForStudent(studentId: string, modules: string[]) {
         title: classTestsTable.title,
         marks: classTestMarksTable.marks,
         feedback: classTestMarksTable.feedback,
-        notApplicable: classTestMarksTable.notApplicable,
       })
       .from(classTestsTable)
-      .leftJoin(
+      // The saved non-N/A row assigns the test to this student. It can still
+      // have blank marks when the student was absent, on leave, or unmarked.
+      .innerJoin(
         classTestMarksTable,
         and(
           eq(classTestMarksTable.testId, classTestsTable.id),
           eq(classTestMarksTable.studentId, studentId),
+          eq(classTestMarksTable.notApplicable, false),
         ),
       )
-      .where(eq(classTestsTable.module, module))
+      .innerJoin(studentsTable, eq(studentsTable.id, classTestMarksTable.studentId))
+      .where(and(
+        eq(classTestsTable.module, module),
+        gte(classTestsTable.date, studentsTable.dateOfJoining),
+        or(isNull(studentsTable.leftOn), lte(classTestsTable.date, studentsTable.leftOn)),
+      ))
       .orderBy(desc(classTestsTable.date));
-    out.push({
-      module,
-      // A test marked N/A for this student is not theirs at all, so it is left out.
-      tests: (rows as unknown as Array<{
-        id: number;
-        date: string;
-        title: string;
-        marks: number | null;
-        feedback: string | null;
-        notApplicable: boolean | null;
-      }>).filter((row) => row.notApplicable !== true).map((row) => ({
-        id: row.id,
-        date: row.date,
-        title: row.title,
-        marks: row.marks,
-        feedback: row.feedback,
-      })),
-    });
+    out.push({ module, tests: rows });
   }
   return out;
 }
@@ -1083,8 +1073,7 @@ async function studentExists(studentId: string, branchId?: number): Promise<bool
   return Boolean(student);
 }
 
-// Student-facing class tests: every test held on any module this student belongs to,
-// with only this student's own marks. Students never see another learner's marks.
+// Student-facing class tests: the tests assigned to this student in their modules.
 router.get(
   "/student/class-tests",
   requireRole("student"),
