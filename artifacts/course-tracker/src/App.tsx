@@ -8,7 +8,6 @@ import {
   getListStudentsQueryKey,
   getListTeacherStudentsQueryKey,
   getListTeachersQueryKey,
-  useCreateStudent,
   useCreateTeacher,
   useDeleteTeacher,
   useGetAdminSummary,
@@ -79,7 +78,7 @@ import {
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import zedkingLogo from './assets/zedking-logo.png';
 import hascLogo from './assets/hasc logo.jpg';
-import { Link, Route, Switch, useLocation, useParams, Router as WouterRouter } from 'wouter';
+import { Link, Redirect, Route, Switch, useLocation, useParams, Router as WouterRouter } from 'wouter';
 import { ErrorBoundary } from '@/components/error-boundary';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -654,7 +653,7 @@ function Shell({ user, children }: { user: CurrentUser; children: ReactNode }) {
   ? [
       { href: '/admin/dashboard', label: 'Admin dashboard', icon: LayoutDashboard },
       { href: '/admin/branches', label: 'Branches', icon: GitBranch },
-      { href: '/admin/students', label: 'Add student', icon: Users, children: [{ href: '/admin/students/enrolled', label: 'Student list', icon: UserCheck }] },
+      { href: '/admin/students/enrolled', label: 'Student list', icon: UserCheck },
       { href: '/admin/announcements', label: 'Announcements', icon: Megaphone },
       { href: '/admin/documents', label: 'Course files', icon: FileText },
     ]
@@ -4508,23 +4507,21 @@ function StudentClassTestsPage() {
   </>;
 }
 
-type NewStudentInput = { fullName: string; fathersName: string; course: string; dateOfJoining: string; contactNumber: string; email: string; password: string; address: string | null; guardianContact: string | null; branchId?: number | null };
+type NewStudentInput = { fullName: string; fathersName: string; course: string; admissionDate: string; dateOfJoining: string; contactNumber: string; email: string; password: string; address: string | null; guardianContact: string | null };
 
-type StudentProfileForm = { fullName: string; fathersName: string; course: string; dateOfJoining: string; contactNumber: string; guardianContact: string; email: string; address: string };
+type StudentProfileForm = { fullName: string; fathersName: string; course: string; admissionDate: string; dateOfJoining: string; contactNumber: string; guardianContact: string; email: string; address: string };
 
-function JoiningDateField({ value, onChange }: { value: string; onChange: (iso: string) => void }) {
-  return <label className="grid gap-1.5 text-sm font-medium">Joining date
-    <input type="date" className="h-9 rounded-md border border-input bg-card px-3 text-sm" value={value} onChange={(e) => onChange(e.target.value)} required data-testid="input-student-doj" aria-label="Joining date" />
+function StudentDateField({ label, testId, value, onChange }: { label: string; testId: string; value: string; onChange: (iso: string) => void }) {
+  return <label className="grid gap-1.5 text-sm font-medium">{label}
+    <input type="date" className="h-9 rounded-md border border-input bg-card px-3 text-sm" value={value} onChange={(e) => onChange(e.target.value)} required data-testid={testId} />
   </label>;
 }
 
-function StudentEnrolForm({ kicker, total, creating, photoBase, onCreate, showBranch = true }: { kicker: string; total: number; creating: boolean; photoBase: string; onCreate: (data: NewStudentInput) => Promise<Student>; showBranch?: boolean }) {
+function StudentEnrolForm({ kicker, total, creating, photoBase, onCreate }: { kicker: string; total: number; creating: boolean; photoBase: string; onCreate: (data: NewStudentInput) => Promise<Student> }) {
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
-  const branches = useBranches();
-  const emptyForm = { fullName: '', fathersName: '', course: '', dateOfJoining: '', contactNumber: '', guardianContact: '', address: '', email: '', password: '', confirmPassword: '' };
+  const emptyForm = { fullName: '', fathersName: '', course: '', admissionDate: '', dateOfJoining: '', contactNumber: '', guardianContact: '', address: '', email: '', password: '', confirmPassword: '' };
   const [form, setForm] = useState(emptyForm);
-  const [branchId, setBranchId] = useState<string>('');
   // The photo is held here and attached straight after the record exists, because the
   // student only gets an id once the create has gone through.
   const [photo, setPhoto] = useState<string | null>(null);
@@ -4548,7 +4545,6 @@ function StudentEnrolForm({ kicker, total, creating, photoBase, onCreate, showBr
     event.preventDefault();
     setNotice('');
     setError('');
-    if (showBranch && !branchId) { setError('Choose a branch.'); return; }
     if (!form.course.trim() || !form.address.trim() || !form.guardianContact.trim()) { setError('Complete all required fields.'); return; }
     if (form.password.trim() !== form.confirmPassword.trim()) { setError('The passwords do not match.'); return; }
     if (!form.dateOfJoining) { setError('Choose the joining date — day, month and year.'); return; }
@@ -4562,7 +4558,7 @@ function StudentEnrolForm({ kicker, total, creating, photoBase, onCreate, showBr
     const email = form.email.trim().toLowerCase();
     const password = form.password.trim();
     if (!password) { setError('Enter a password for this student.'); return; }
-    onCreate({ fullName: form.fullName.trim(), fathersName: form.fathersName.trim(), course: form.course, dateOfJoining: form.dateOfJoining, contactNumber: form.contactNumber.trim(), email, password, address: form.address.trim() || null, guardianContact: form.guardianContact.trim() || null, branchId: branchId ? Number(branchId) : null })
+    onCreate({ fullName: form.fullName.trim(), fathersName: form.fathersName.trim(), course: form.course, admissionDate: form.admissionDate, dateOfJoining: form.dateOfJoining, contactNumber: form.contactNumber.trim(), email, password, address: form.address.trim() || null, guardianContact: form.guardianContact.trim() || null })
       .then((student) => {
         if (!photo) return student;
         // A failed photo must not read as a failed enrolment — the record is already saved.
@@ -4595,8 +4591,8 @@ function StudentEnrolForm({ kicker, total, creating, photoBase, onCreate, showBr
         <div><Field label="Full name" value={form.fullName} onChange={updateForm('fullName')} minLength={2} placeholder="Enter full name" required data-testid="input-student-full-name" /></div>
         <div><Field label="Father's name" value={form.fathersName} onChange={updateForm('fathersName')} minLength={2} placeholder="Enter father's name" required data-testid="input-student-fathers-name" /></div>
         <Field label="Course" value={form.course} onChange={updateForm('course')} minLength={2} placeholder="Enter course name" required data-testid="input-student-course" />
-        {showBranch && branches && branches.length > 0 && <label className="grid gap-1.5 text-sm font-medium">Branch<select className="h-9 rounded-md border border-input bg-card px-3 text-sm" value={branchId} onChange={(e) => setBranchId(e.target.value)} required data-testid="select-student-branch"><option value="">Select branch</option>{branches.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}</select></label>}
-        <JoiningDateField value={form.dateOfJoining} onChange={(iso) => setForm((v) => ({ ...v, dateOfJoining: iso }))} />
+        <StudentDateField label="Admission date" testId="input-student-admission-date" value={form.admissionDate} onChange={(iso) => setForm((v) => ({ ...v, admissionDate: iso }))} />
+        <StudentDateField label="Joining date" testId="input-student-doj" value={form.dateOfJoining} onChange={(iso) => setForm((v) => ({ ...v, dateOfJoining: iso }))} />
         <Field label="Contact number" value={form.contactNumber} onChange={updateForm('contactNumber')} minLength={6} maxLength={12} placeholder="Enter contact number" required data-testid="input-student-contact" />
         <Field label="Parent / guardian contact" value={form.guardianContact} onChange={updateForm('guardianContact')} minLength={6} maxLength={12} placeholder="Enter parent or guardian contact" required data-testid="input-student-guardian-contact" />
         <Field label="Email address" type="email" value={form.email} onChange={updateForm('email')} placeholder="Enter email address" required data-testid="input-student-email" />
@@ -4609,16 +4605,6 @@ function StudentEnrolForm({ kicker, total, creating, photoBase, onCreate, showBr
       {error && <p className="mt-3 rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive" data-testid="status-enroll-error">{error}</p>}
       {notice && <p className="mt-3 rounded-md bg-accent/15 px-3 py-2 text-sm font-medium text-primary" data-testid="status-enroll-success">{notice}</p>}
     </section></>;
-}
-
-function AdminStudentsPage() {
-  const students = useListStudents(undefined, { query: { queryKey: getListStudentsQueryKey(undefined) } });
-  const create = useCreateStudent();
-  return <StudentEnrolForm kicker="Admin / student room" total={students.data?.length ?? 0} creating={create.isPending} photoBase="/api/admin/students"
-    onCreate={(data) => new Promise<Student>((resolve, reject) => create.mutate({ data }, {
-      onSuccess: (student) => { queryClient.invalidateQueries({ queryKey: getListStudentsQueryKey() }); resolve(student); },
-      onError: () => reject(new Error('create failed')),
-    }))} />;
 }
 
 function TeacherAddStudentPage({ user }: { user: CurrentUser }) {
@@ -4636,7 +4622,7 @@ function TeacherAddStudentPage({ user }: { user: CurrentUser }) {
       })
       .finally(() => setCreating(false));
   };
-  return <StudentEnrolForm kicker={`Teacher / ${user.module ? moduleNames[user.module] : 'module desk'}`} total={students.data?.length ?? 0} creating={creating} photoBase="/api/teacher/students" onCreate={onCreate} showBranch={false} />;
+  return <StudentEnrolForm kicker={`Teacher / ${user.module ? moduleNames[user.module] : 'module desk'}`} total={students.data?.length ?? 0} creating={creating} photoBase="/api/teacher/students" onCreate={onCreate} />;
 }
 
 function AdminEnrolledPage() {
@@ -4686,7 +4672,7 @@ function BranchAddStudentPage() {
   };
   useEffect(() => { load(); }, []);
   // Branch offices post to /branch/students; the branch is taken from the session, so
-  // the form hides its branch select and the create always lands under this branch.
+  // the create always lands under this branch.
   const onCreate = (data: NewStudentInput) => {
     setCreating(true);
     return fetch('/api/branch/students', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) })
@@ -4694,7 +4680,7 @@ function BranchAddStudentPage() {
       .then(({ ok, body }) => { if (!ok) throw new Error('create failed'); load(); return body as Student; })
       .finally(() => setCreating(false));
   };
-  return <StudentEnrolForm kicker="Branch / student room" total={students?.length ?? 0} creating={creating} photoBase="/api/branch/students" showBranch={false} onCreate={onCreate} />;
+  return <StudentEnrolForm kicker="Branch / student room" total={students?.length ?? 0} creating={creating} photoBase="/api/branch/students" onCreate={onCreate} />;
 }
 
 function BranchStudentListPage() {
@@ -4756,7 +4742,7 @@ function readSquarePhoto(file: File, size = 320): Promise<string> {
   });
 }
 
-const emptyProfileForm: StudentProfileForm = { fullName: '', fathersName: '', course: '', dateOfJoining: '', contactNumber: '', guardianContact: '', email: '', address: '' };
+const emptyProfileForm: StudentProfileForm = { fullName: '', fathersName: '', course: '', admissionDate: '', dateOfJoining: '', contactNumber: '', guardianContact: '', email: '', address: '' };
 
 function StudentDetailPage({ scope }: { scope: 'admin' | 'teacher' | 'branch' }) {
   const params = useParams<{ id: string }>();
@@ -4848,7 +4834,8 @@ function StudentDetailPage({ scope }: { scope: 'admin' | 'teacher' | 'branch' })
       fullName: student?.fullName ?? '',
       fathersName: student?.fathersName ?? '',
       course: student?.course ?? '',
-      dateOfJoining: student?.dateOfJoining ?? '',
+      admissionDate: joinedOn(student?.admissionDate ?? student?.dateOfJoining ?? ''),
+      dateOfJoining: joinedOn(student?.dateOfJoining ?? ''),
       contactNumber: student?.contactNumber ?? '',
       guardianContact: student?.guardianContact ?? '',
       email: student?.email ?? '',
@@ -4869,7 +4856,7 @@ function StudentDetailPage({ scope }: { scope: 'admin' | 'teacher' | 'branch' })
     const emailError = validateStudentEmail(profileForm.email);
     if (emailError) { setProfileError(emailError); return; }
     setProfileSaving(true);
-    fetch(base, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fullName: profileForm.fullName.trim(), fathersName: profileForm.fathersName.trim(), course: profileForm.course, dateOfJoining: profileForm.dateOfJoining, contactNumber: profileForm.contactNumber.trim(), email: profileForm.email.trim().toLowerCase(), address: profileForm.address.trim() || null, guardianContact: profileForm.guardianContact.trim() || null }) })
+    fetch(base, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fullName: profileForm.fullName.trim(), fathersName: profileForm.fathersName.trim(), course: profileForm.course, admissionDate: profileForm.admissionDate, dateOfJoining: profileForm.dateOfJoining, contactNumber: profileForm.contactNumber.trim(), email: profileForm.email.trim().toLowerCase(), address: profileForm.address.trim() || null, guardianContact: profileForm.guardianContact.trim() || null }) })
       .then((res) => res.json().then((body) => ({ ok: res.ok, status: res.status, body })))
       .then(({ ok, status, body }) => {
         if (!ok) { if (status === 409) throw new Error('An account with this email already exists.'); throw new Error('save failed'); }
@@ -4893,6 +4880,7 @@ function StudentDetailPage({ scope }: { scope: 'admin' | 'teacher' | 'branch' })
     ['Full name', student.fullName],
     ["Father's name", student.fathersName],
     ['Course', student.course],
+    ['Admission date', joinedOn(student.admissionDate ?? student.dateOfJoining)],
     ['Joining date', joinedOn(student.dateOfJoining)],
     ['Contact number', student.contactNumber],
     ['Parent / guardian contact', student.guardianContact || '—'],
@@ -4915,7 +4903,8 @@ function StudentDetailPage({ scope }: { scope: 'admin' | 'teacher' | 'branch' })
           <Field label="Full name" value={profileForm.fullName} onChange={(e) => setProfileForm((v) => ({ ...v, fullName: e.target.value }))} minLength={2} required data-testid="input-edit-full-name" />
           <Field label="Father&apos;s name" value={profileForm.fathersName} onChange={(e) => setProfileForm((v) => ({ ...v, fathersName: e.target.value }))} minLength={2} required data-testid="input-edit-fathers-name" />
           <Field label="Course" value={profileForm.course} onChange={(e) => setProfileForm((v) => ({ ...v, course: e.target.value }))} minLength={2} placeholder="Enter course name" required data-testid="input-edit-course" />
-          <JoiningDateField value={profileForm.dateOfJoining} onChange={(iso) => setProfileForm((v) => ({ ...v, dateOfJoining: iso }))} />
+          <StudentDateField label="Admission date" testId="input-edit-admission-date" value={profileForm.admissionDate} onChange={(iso) => setProfileForm((v) => ({ ...v, admissionDate: iso }))} />
+          <StudentDateField label="Joining date" testId="input-student-doj" value={profileForm.dateOfJoining} onChange={(iso) => setProfileForm((v) => ({ ...v, dateOfJoining: iso }))} />
           <Field label="Contact number" value={profileForm.contactNumber} onChange={(e) => setProfileForm((v) => ({ ...v, contactNumber: e.target.value }))} minLength={6} maxLength={12} required data-testid="input-edit-contact" />
           <Field label="Parent / guardian contact" value={profileForm.guardianContact} onChange={(e) => setProfileForm((v) => ({ ...v, guardianContact: e.target.value }))} minLength={6} maxLength={12} placeholder="Enter parent or guardian contact" required data-testid="input-edit-guardian-contact" />
           <div className="sm:col-span-2"><Field label="Email address" type="email" value={profileForm.email} onChange={(e) => setProfileForm((v) => ({ ...v, email: e.target.value }))} required data-testid="input-edit-email" /></div>
@@ -6318,7 +6307,7 @@ function Router() {
   // A route change resets the scroll: staying where you were (say, halfway down a
   // long student list) would make the opened detail screen start in the middle.
   useEffect(() => { window.scrollTo({ top: 0, left: 0 }); }, [pathname]);
-  return <ErrorBoundary resetKey={pathname}><Switch><Route path="/" component={Home} /><Route path="/admin" component={AdminLoginPage} /><Route path="/admin/login" component={AdminLoginPage} /><Route path="/student/login" component={StudentAuthPage} /><Route path="/admin/dashboard"><Protected role="admin"><AdminModulesPage /></Protected></Route><Route path="/admin/dashboard/:module"><Protected role="admin"><AdminModuleReportPage /></Protected></Route><Route path="/admin/branch/:branchId/module/:module"><Protected role="admin"><AdminBranchModuleRoute /></Protected></Route><Route path="/admin/branch/:branchId/module/:module/report"><Protected role="admin"><AdminBranchModuleReportRoute /></Protected></Route><Route path="/admin/module/:module"><Protected role="admin"><ModuleDetailPage /></Protected></Route><Route path="/admin/settings"><Protected role="admin"><AdminSettingsPage /></Protected></Route><Route path="/admin/panel-logins"><Protected role="admin"><AdminPanelLoginsPage /></Protected></Route><Route path="/admin/students"><Protected role="admin"><AdminStudentsPage /></Protected></Route><Route path="/admin/students/enrolled"><Protected role="admin"><AdminEnrolledPage /></Protected></Route><Route path="/admin/students/:id"><Protected role="admin"><StudentDetailPage scope="admin" /></Protected></Route><Route path="/admin/announcements"><Protected role="admin"><AdminAnnouncementsFromRoute /></Protected></Route><Route path="/admin/documents"><Protected role="admin"><AdminDocumentsFromRoute /></Protected></Route><Route path="/admin/branches"><Protected role="admin"><AdminBranchesPage /></Protected></Route><Route path="/admin/branch/:id"><Protected role="admin"><AdminBranchPage /></Protected></Route><Route path="/admin/:panel"><ModulePanelRoute /></Route><Route path="/teacher/add-student"><Protected role="teacher"><TeacherAddStudentFromRoute /></Protected></Route><Route path="/teacher/attendance"><Protected role="teacher"><TeacherAttendanceFromRoute /></Protected></Route><Route path="/teacher/assessment"><Protected role="teacher"><TeacherAssessmentFromRoute /></Protected></Route><Route path="/teacher/announcements"><Protected role="teacher"><TeacherAnnouncementsFromRoute /></Protected></Route><Route path="/teacher/documents"><Protected role="teacher"><TeacherDocumentsFromRoute /></Protected></Route><Route path="/teacher/students"><Protected role="teacher"><TeacherStudentListFromRoute /></Protected></Route><Route path="/teacher/students/:id"><Protected role="teacher"><StudentDetailPage scope="teacher" /></Protected></Route><Route path="/teacher"><Protected role="teacher"><TeacherPageFromRoute /></Protected></Route><Route path="/student/profile"><Protected role="student"><StudentProfileFromRoute /></Protected></Route><Route path="/student/modules"><Protected role="student"><StudentModulesPage /></Protected></Route><Route path="/student/project"><Protected role="student"><StudentProjectPage /></Protected></Route><Route path="/student/announcements"><Protected role="student"><StudentAnnouncementsPage /></Protected></Route><Route path="/student/class-tests"><Protected role="student"><StudentClassTestsFromRoute /></Protected></Route><Route path="/student"><Protected role="student"><StudentPageFromRoute /></Protected></Route><Route path="/branch/module/:module/report"><Protected role="branch"><BranchModuleReportRoute /></Protected></Route><Route path="/branch/module/:module"><Protected role="branch"><BranchModuleRoute /></Protected></Route><Route path="/branch/add-student"><Protected role="branch"><BranchAddStudentPage /></Protected></Route><Route path="/branch/students/:id"><Protected role="branch"><StudentDetailPage scope="branch" /></Protected></Route><Route path="/branch/students"><Protected role="branch"><BranchStudentListPage /></Protected></Route><Route path="/branch/documents"><Protected role="branch"><BranchDocumentsFromRoute /></Protected></Route><Route path="/branch/announcements"><Protected role="branch"><BranchAnnouncementsFromRoute /></Protected></Route><Route path="/branch"><Protected role="branch"><BranchPage /></Protected></Route><Route path="/:code"><LoginCodeRoute /></Route><Route component={() => <div className="grid min-h-[100dvh] place-items-center p-6"><div className="text-center"><p className="font-mono-ui text-xs uppercase tracking-wider text-primary">404</p><h1 className="mt-2 font-display text-4xl font-bold">Page not found</h1><Link href="/" className="mt-5 inline-flex text-sm font-semibold text-primary" data-testid="link-not-found-home">Return home <ArrowRight size={15} /></Link></div></div>} /></Switch></ErrorBoundary>;
+  return <ErrorBoundary resetKey={pathname}><Switch><Route path="/" component={Home} /><Route path="/admin" component={AdminLoginPage} /><Route path="/admin/login" component={AdminLoginPage} /><Route path="/student/login" component={StudentAuthPage} /><Route path="/admin/dashboard"><Protected role="admin"><AdminModulesPage /></Protected></Route><Route path="/admin/dashboard/:module"><Protected role="admin"><AdminModuleReportPage /></Protected></Route><Route path="/admin/branch/:branchId/module/:module"><Protected role="admin"><AdminBranchModuleRoute /></Protected></Route><Route path="/admin/branch/:branchId/module/:module/report"><Protected role="admin"><AdminBranchModuleReportRoute /></Protected></Route><Route path="/admin/module/:module"><Protected role="admin"><ModuleDetailPage /></Protected></Route><Route path="/admin/settings"><Protected role="admin"><AdminSettingsPage /></Protected></Route><Route path="/admin/panel-logins"><Protected role="admin"><AdminPanelLoginsPage /></Protected></Route><Route path="/admin/students"><Protected role="admin"><Redirect to="/admin/students/enrolled" replace /></Protected></Route><Route path="/admin/students/enrolled"><Protected role="admin"><AdminEnrolledPage /></Protected></Route><Route path="/admin/students/:id"><Protected role="admin"><StudentDetailPage scope="admin" /></Protected></Route><Route path="/admin/announcements"><Protected role="admin"><AdminAnnouncementsFromRoute /></Protected></Route><Route path="/admin/documents"><Protected role="admin"><AdminDocumentsFromRoute /></Protected></Route><Route path="/admin/branches"><Protected role="admin"><AdminBranchesPage /></Protected></Route><Route path="/admin/branch/:id"><Protected role="admin"><AdminBranchPage /></Protected></Route><Route path="/admin/:panel"><ModulePanelRoute /></Route><Route path="/teacher/add-student"><Protected role="teacher"><TeacherAddStudentFromRoute /></Protected></Route><Route path="/teacher/attendance"><Protected role="teacher"><TeacherAttendanceFromRoute /></Protected></Route><Route path="/teacher/assessment"><Protected role="teacher"><TeacherAssessmentFromRoute /></Protected></Route><Route path="/teacher/announcements"><Protected role="teacher"><TeacherAnnouncementsFromRoute /></Protected></Route><Route path="/teacher/documents"><Protected role="teacher"><TeacherDocumentsFromRoute /></Protected></Route><Route path="/teacher/students"><Protected role="teacher"><TeacherStudentListFromRoute /></Protected></Route><Route path="/teacher/students/:id"><Protected role="teacher"><StudentDetailPage scope="teacher" /></Protected></Route><Route path="/teacher"><Protected role="teacher"><TeacherPageFromRoute /></Protected></Route><Route path="/student/profile"><Protected role="student"><StudentProfileFromRoute /></Protected></Route><Route path="/student/modules"><Protected role="student"><StudentModulesPage /></Protected></Route><Route path="/student/project"><Protected role="student"><StudentProjectPage /></Protected></Route><Route path="/student/announcements"><Protected role="student"><StudentAnnouncementsPage /></Protected></Route><Route path="/student/class-tests"><Protected role="student"><StudentClassTestsFromRoute /></Protected></Route><Route path="/student"><Protected role="student"><StudentPageFromRoute /></Protected></Route><Route path="/branch/module/:module/report"><Protected role="branch"><BranchModuleReportRoute /></Protected></Route><Route path="/branch/module/:module"><Protected role="branch"><BranchModuleRoute /></Protected></Route><Route path="/branch/add-student"><Protected role="branch"><BranchAddStudentPage /></Protected></Route><Route path="/branch/students/:id"><Protected role="branch"><StudentDetailPage scope="branch" /></Protected></Route><Route path="/branch/students"><Protected role="branch"><BranchStudentListPage /></Protected></Route><Route path="/branch/documents"><Protected role="branch"><BranchDocumentsFromRoute /></Protected></Route><Route path="/branch/announcements"><Protected role="branch"><BranchAnnouncementsFromRoute /></Protected></Route><Route path="/branch"><Protected role="branch"><BranchPage /></Protected></Route><Route path="/:code"><LoginCodeRoute /></Route><Route component={() => <div className="grid min-h-[100dvh] place-items-center p-6"><div className="text-center"><p className="font-mono-ui text-xs uppercase tracking-wider text-primary">404</p><h1 className="mt-2 font-display text-4xl font-bold">Page not found</h1><Link href="/" className="mt-5 inline-flex text-sm font-semibold text-primary" data-testid="link-not-found-home">Return home <ArrowRight size={15} /></Link></div></div>} /></Switch></ErrorBoundary>;
 }
 
 function TeacherAddStudentFromRoute() {

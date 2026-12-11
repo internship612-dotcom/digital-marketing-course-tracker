@@ -14,6 +14,11 @@ export interface StudentCreateInput {
   /** @minLength 2 */
   course: string;
   dateOfJoining: Date;
+  /**
+     * Admission date (YYYY-MM-DD). Defaults to the joining date when omitted.
+     * @pattern ^[0-9]{4}-[0-9]{2}-[0-9]{2}$
+     */
+  admissionDate?: string;
   /** @minLength 6 */
   contactNumber: string;
   email: string;

@@ -12,6 +12,8 @@ export interface Student {
   fathersName: string;
   course: string;
   dateOfJoining: Date;
+  /** @pattern ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ */
+  admissionDate?: string;
   contactNumber: string;
   email: string;
   registrationDate: Date;

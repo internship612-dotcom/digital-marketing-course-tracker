@@ -10,6 +10,7 @@ import {
   timestamp,
   primaryKey,
   unique,
+  uniqueIndex,
 } from "drizzle-orm/pg-core";
 
 // Module keys are now admin-defined text; the catalog below says which module
@@ -86,6 +87,7 @@ export const studentsTable = pgTable("students", {
   fathersName: text("fathers_name").notNull(),
   course: text("course").notNull(),
   dateOfJoining: date("date_of_joining").notNull(),
+  admissionDate: date("admission_date"),
   contactNumber: text("contact_number").notNull(),
   // Optional on purpose: existing records predate both fields.
   address: text("address"),
@@ -240,7 +242,10 @@ export const announcementsTable = pgTable("announcements", {
   studentId: text("student_id").references(() => studentsTable.id, {
     onDelete: "cascade",
   }),
-});
+  projectStartsOn: date("project_starts_on"),
+}, (table) => [
+  uniqueIndex("announcements_project_window_unique").on(table.studentId, table.module, table.authorName, table.projectStartsOn),
+]);
 
 // The course PDFs students read: one current file per (module, kind), which is what
 // makes the composite primary key the whole replace story — uploading a new syllabus

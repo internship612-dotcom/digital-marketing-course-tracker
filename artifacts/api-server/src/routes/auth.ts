@@ -196,6 +196,7 @@ router.post("/auth/register", async (req, res): Promise<void> => {
       fathersName: data.fathersName.trim(),
       course: data.course.trim(),
       dateOfJoining: data.dateOfJoining.toISOString().slice(0, 10),
+      admissionDate: data.dateOfJoining.toISOString().slice(0, 10),
       contactNumber: data.contactNumber.trim(),
       email,
       passwordHash: await hashPassword(data.password),

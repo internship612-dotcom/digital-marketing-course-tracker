@@ -36,6 +36,23 @@ async function ensureStudentLeftColumns(): Promise<void> {
   }
 }
 
+async function ensureStudentAdmissionDates(): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`ALTER TABLE students ADD COLUMN IF NOT EXISTS admission_date date`);
+    await tx.execute(sql`UPDATE students SET admission_date = date_of_joining WHERE admission_date IS NULL`);
+  });
+}
+
+async function ensureProjectReminderWindows(): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`ALTER TABLE announcements ADD COLUMN IF NOT EXISTS project_starts_on date`);
+    await tx.execute(sql`
+      CREATE UNIQUE INDEX IF NOT EXISTS announcements_project_window_unique
+      ON announcements (student_id, module, author_name, project_starts_on)
+    `);
+  });
+}
+
 // Institute-wide non-teaching days. Kept separate from the column above because this one is
 // a whole table, and it has to be created with its unique constraint on `date` — that is
 // what stops two desks recording two different events for the same day.
@@ -410,7 +427,9 @@ ensureCalendarEventsTable()
   .then(ensureBranchStructure)
   .then(ensureLoginCodes)
   .catch((err) => logger.warn({ err }, "Schema checks failed"))
-  .finally(() => {
+  .then(ensureStudentAdmissionDates)
+  .then(ensureProjectReminderWindows)
+  .then(() => {
     app.listen(port, (err) => {
       if (err) {
         logger.error({ err }, "Error listening on port");
@@ -419,8 +438,7 @@ ensureCalendarEventsTable()
 
       logger.info({ port }, "Server listening");
 
-      // Project reminders are every fifteen days per student, so an hourly pass is plenty;
-      // the run itself is idempotent, which is why a restart can safely re-check immediately.
+      // The hourly pass can catch up after downtime without duplicating a project reminder.
       const runReminders = () => {
         void runAutoProjectReminders()
           .then((result) => logger.info(result, "Project reminders checked"))
@@ -429,4 +447,8 @@ ensureCalendarEventsTable()
       runReminders();
       setInterval(runReminders, 60 * 60 * 1000).unref();
     });
+  })
+  .catch((err) => {
+    logger.error({ err }, "Required schema migration failed");
+    process.exit(1);
   });

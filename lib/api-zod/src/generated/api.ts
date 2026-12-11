@@ -266,12 +266,16 @@ export const ListStudentsQueryParams = zod.object({
   "search": zod.coerce.string().optional()
 })
 
+export const listStudentsResponseAdmissionDateRegExp = new RegExp('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+
+
 export const ListStudentsResponseItem = zod.object({
   "id": zod.string(),
   "fullName": zod.string(),
   "fathersName": zod.string(),
   "course": zod.string(),
   "dateOfJoining": zod.coerce.date(),
+  "admissionDate": zod.string().regex(listStudentsResponseAdmissionDateRegExp).optional(),
   "contactNumber": zod.string(),
   "email": zod.string().email(),
   "registrationDate": zod.coerce.date(),
@@ -295,6 +299,7 @@ export const createStudentBodyFathersNameMin = 2;
 
 export const createStudentBodyCourseMin = 2;
 
+export const createStudentBodyAdmissionDateRegExp = new RegExp('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
 export const createStudentBodyContactNumberMin = 6;
 
 export const createStudentBodyPasswordMin = 6;
@@ -306,6 +311,7 @@ export const CreateStudentBody = zod.object({
   "fathersName": zod.string().min(createStudentBodyFathersNameMin),
   "course": zod.string().min(createStudentBodyCourseMin),
   "dateOfJoining": zod.coerce.date(),
+  "admissionDate": zod.string().regex(createStudentBodyAdmissionDateRegExp).optional().describe('Admission date (YYYY-MM-DD). Defaults to the joining date when omitted.'),
   "contactNumber": zod.string().min(createStudentBodyContactNumberMin),
   "email": zod.string().email(),
   "password": zod.string().min(createStudentBodyPasswordMin),
@@ -314,12 +320,16 @@ export const CreateStudentBody = zod.object({
   "branchId": zod.number().int().nullish()
 })
 
+export const createStudentResponseAdmissionDateRegExp = new RegExp('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+
+
 export const CreateStudentResponse = zod.object({
   "id": zod.string(),
   "fullName": zod.string(),
   "fathersName": zod.string(),
   "course": zod.string(),
   "dateOfJoining": zod.coerce.date(),
+  "admissionDate": zod.string().regex(createStudentResponseAdmissionDateRegExp).optional(),
   "contactNumber": zod.string(),
   "email": zod.string().email(),
   "registrationDate": zod.coerce.date(),
@@ -340,12 +350,16 @@ export const GetStudentParams = zod.object({
   "id": zod.coerce.string()
 })
 
+export const getStudentResponseAdmissionDateRegExp = new RegExp('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+
+
 export const GetStudentResponse = zod.object({
   "id": zod.string(),
   "fullName": zod.string(),
   "fathersName": zod.string(),
   "course": zod.string(),
   "dateOfJoining": zod.coerce.date(),
+  "admissionDate": zod.string().regex(getStudentResponseAdmissionDateRegExp).optional(),
   "contactNumber": zod.string(),
   "email": zod.string().email(),
   "registrationDate": zod.coerce.date(),
@@ -372,6 +386,7 @@ export const updateStudentBodyFathersNameMin = 2;
 
 export const updateStudentBodyCourseMin = 2;
 
+export const updateStudentBodyAdmissionDateRegExp = new RegExp('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
 export const updateStudentBodyContactNumberMin = 6;
 
 
@@ -381,11 +396,15 @@ export const UpdateStudentBody = zod.object({
   "fathersName": zod.string().min(updateStudentBodyFathersNameMin),
   "course": zod.string().min(updateStudentBodyCourseMin),
   "dateOfJoining": zod.coerce.date(),
+  "admissionDate": zod.string().regex(updateStudentBodyAdmissionDateRegExp).optional().describe('Admission date (YYYY-MM-DD). Keeps the existing date when omitted.'),
   "contactNumber": zod.string().min(updateStudentBodyContactNumberMin),
   "email": zod.string().email(),
   "address": zod.string().nullish(),
   "guardianContact": zod.string().nullish()
 })
+
+export const updateStudentResponseAdmissionDateRegExp = new RegExp('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+
 
 export const UpdateStudentResponse = zod.object({
   "id": zod.string(),
@@ -393,6 +412,7 @@ export const UpdateStudentResponse = zod.object({
   "fathersName": zod.string(),
   "course": zod.string(),
   "dateOfJoining": zod.coerce.date(),
+  "admissionDate": zod.string().regex(updateStudentResponseAdmissionDateRegExp).optional(),
   "contactNumber": zod.string(),
   "email": zod.string().email(),
   "registrationDate": zod.coerce.date(),
@@ -461,12 +481,16 @@ export const ListTeacherStudentsQueryParams = zod.object({
   "search": zod.coerce.string().optional()
 })
 
+export const listTeacherStudentsResponseAdmissionDateRegExp = new RegExp('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+
+
 export const ListTeacherStudentsResponseItem = zod.object({
   "id": zod.string(),
   "fullName": zod.string(),
   "fathersName": zod.string(),
   "course": zod.string(),
   "dateOfJoining": zod.coerce.date(),
+  "admissionDate": zod.string().regex(listTeacherStudentsResponseAdmissionDateRegExp).optional(),
   "contactNumber": zod.string(),
   "email": zod.string().email(),
   "registrationDate": zod.coerce.date(),

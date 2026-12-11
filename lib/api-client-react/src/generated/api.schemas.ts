@@ -102,6 +102,8 @@ export interface StudentCreateInput {
   /** @minLength 2 */
   course: string;
   dateOfJoining: string;
+  /** Admission date (YYYY-MM-DD). Defaults to the joining date when omitted. */
+  admissionDate?: string;
   /** @minLength 6 */
   contactNumber: string;
   email: string;
@@ -120,6 +122,8 @@ export interface StudentUpdateInput {
   /** @minLength 2 */
   course: string;
   dateOfJoining: string;
+  /** Admission date (YYYY-MM-DD). Keeps the existing date when omitted. */
+  admissionDate?: string;
   /** @minLength 6 */
   contactNumber: string;
   email: string;
@@ -162,6 +166,7 @@ export interface Student {
   fathersName: string;
   course: string;
   dateOfJoining: string;
+  admissionDate?: string;
   contactNumber: string;
   email: string;
   registrationDate: string;

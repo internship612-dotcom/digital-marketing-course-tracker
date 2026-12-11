@@ -311,6 +311,7 @@ function studentView(student: typeof studentsTable.$inferSelect) {
     fathersName: student.fathersName,
     course: student.course,
     dateOfJoining: student.dateOfJoining,
+    admissionDate: student.admissionDate ?? student.dateOfJoining,
     contactNumber: student.contactNumber,
     email: student.email,
     registrationDate: student.registrationDate.toISOString(),
@@ -322,6 +323,18 @@ function studentView(student: typeof studentsTable.$inferSelect) {
     leftOn: student.leftOn ?? null,
     leftReason: student.leftReason ?? null,
   };
+}
+
+function validAdmissionDate(value: string | undefined): boolean {
+  if (value === undefined) return true;
+  const date = new Date(`${value}T00:00:00Z`);
+  return !value.startsWith("0000-") && Number.isFinite(date.getTime()) && isoDay(date) === value;
+}
+
+function teacherStudentScope(req: Request): SQL | undefined {
+  if (req.auth?.role !== "teacher") return undefined;
+  return sql`COALESCE(${studentsTable.branchId}, (SELECT id FROM branches WHERE name = 'Zedking')) =
+    (SELECT branch_id FROM modules WHERE id = ${req.auth.module ?? ""})`;
 }
 
 // A student who has left the course (passout / dropout / other) and whose last day is
@@ -597,7 +610,7 @@ router.post(
   requireRole("admin"),
   async (req, res): Promise<void> => {
     const parsed = CreateStudentBody.safeParse(req.body);
-    if (!parsed.success) {
+    if (!parsed.success || !validAdmissionDate(parsed.data.admissionDate)) {
       res.status(400).json({ error: "Please complete all student fields correctly." });
       return;
     }
@@ -637,6 +650,7 @@ router.post(
         fathersName: data.fathersName.trim(),
         course: data.course.trim(),
         dateOfJoining: data.dateOfJoining.toISOString().slice(0, 10),
+        admissionDate: data.admissionDate ?? data.dateOfJoining.toISOString().slice(0, 10),
         contactNumber: data.contactNumber.trim(),
         email,
         address: optionalText(data.address),
@@ -1143,7 +1157,7 @@ router.get(
     const students = await db
       .select()
       .from(studentsTable)
-      .where(
+      .where(and(teacherStudentScope(req),
         search
           ? or(
               ilike(studentsTable.fullName, `%${search}%`),
@@ -1151,7 +1165,7 @@ router.get(
               ilike(studentsTable.id, `%${search}%`),
             )
           : undefined,
-      )
+      ))
       .orderBy(asc(studentsTable.fullName));
     res.json(ListTeacherStudentsResponse.parse(students.map(studentView)));
   },
@@ -1166,7 +1180,7 @@ router.post(
   requireRole("teacher"),
   async (req, res): Promise<void> => {
     const parsed = CreateStudentBody.safeParse(req.body);
-    if (!parsed.success) {
+    if (!parsed.success || !validAdmissionDate(parsed.data.admissionDate)) {
       res.status(400).json({ error: "Please complete all student fields correctly." });
       return;
     }
@@ -1190,7 +1204,10 @@ router.post(
       .from(modulesCatalog)
       .where(eq(modulesCatalog.id, req.auth.module))
       .limit(1);
-    const branchId = ownerModule?.branchId ?? data.branchId ?? null;
+    if (!ownerModule) {
+      res.status(400).json({ error: "Module not resolved." });
+      return;
+    }
     const [lastStudent] = await db
       .select({ id: studentsTable.id })
       .from(studentsTable)
@@ -1204,13 +1221,14 @@ router.post(
         fathersName: data.fathersName.trim(),
         course: data.course.trim(),
         dateOfJoining: data.dateOfJoining.toISOString().slice(0, 10),
+        admissionDate: data.admissionDate ?? data.dateOfJoining.toISOString().slice(0, 10),
         contactNumber: data.contactNumber.trim(),
         email,
         address: optionalText(data.address),
         guardianContact: optionalText(data.guardianContact),
         passwordHash: await hashPassword(data.password),
         plainPassword: data.password,
-        branchId,
+        branchId: ownerModule.branchId,
       })
       .returning();
     res.status(201).json(CreateStudentResponse.parse(studentView(student)));
@@ -2206,7 +2224,7 @@ router.get(
     const [student] = await db
       .select()
       .from(studentsTable)
-      .where(eq(studentsTable.id, String(req.params.id ?? "")))
+      .where(and(eq(studentsTable.id, String(req.params.id ?? "")), teacherStudentScope(req)))
       .limit(1);
     if (!student) {
       res.status(404).json({ error: "Student not found." });
@@ -2403,7 +2421,7 @@ router.patch(
   requireRole("admin", "teacher"),
   async (req, res): Promise<void> => {
     const parsed = UpdateStudentBody.safeParse(req.body);
-    if (!parsed.success) {
+    if (!parsed.success || !validAdmissionDate(parsed.data.admissionDate)) {
       res.status(400).json({ error: "Please complete all student fields correctly." });
       return;
     }
@@ -2419,11 +2437,12 @@ router.patch(
       res.status(409).json({ error: "An account with this email already exists." });
       return;
     }
-    const student = await updateStudentKeepingAttendance(eq(studentsTable.id, id), id, {
+    const student = await updateStudentKeepingAttendance(and(eq(studentsTable.id, id), teacherStudentScope(req)), id, {
       fullName: data.fullName.trim(),
       fathersName: data.fathersName.trim(),
       course: data.course.trim(),
       dateOfJoining: data.dateOfJoining.toISOString().slice(0, 10),
+      admissionDate: data.admissionDate,
       contactNumber: data.contactNumber.trim(),
       email,
       address: optionalText(data.address),
@@ -5025,7 +5044,7 @@ router.post(
       return;
     }
     const parsed = CreateStudentBody.safeParse(req.body);
-    if (!parsed.success) {
+    if (!parsed.success || !validAdmissionDate(parsed.data.admissionDate)) {
       res.status(400).json({ error: "Please complete all student fields correctly." });
       return;
     }
@@ -5053,6 +5072,7 @@ router.post(
         fathersName: data.fathersName.trim(),
         course: data.course.trim(),
         dateOfJoining: data.dateOfJoining.toISOString().slice(0, 10),
+        admissionDate: data.admissionDate ?? data.dateOfJoining.toISOString().slice(0, 10),
         contactNumber: data.contactNumber.trim(),
         email,
         address: optionalText(data.address),
@@ -5244,7 +5264,7 @@ router.patch(
       return;
     }
     const parsed = UpdateStudentBody.safeParse(req.body);
-    if (!parsed.success) {
+    if (!parsed.success || !validAdmissionDate(parsed.data.admissionDate)) {
       res.status(400).json({ error: "Please complete all student fields correctly." });
       return;
     }
@@ -5268,6 +5288,7 @@ router.patch(
         fathersName: data.fathersName.trim(),
         course: data.course.trim(),
         dateOfJoining: data.dateOfJoining.toISOString().slice(0, 10),
+        admissionDate: data.admissionDate,
         contactNumber: data.contactNumber.trim(),
         email,
         address: optionalText(data.address),
@@ -5805,8 +5826,23 @@ router.delete(
   },
 );
 
-  // Students read published notices for the modules inside THEIR branch only.
-  router.get(
+const announcementCalendar = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Kolkata",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+function currentProjectSlot(module: Module, joinedOn: string, leftOn: string | null, day: string) {
+  return projectSchedule(module, joinedOn, leftOn).find(({ start, due }) => start <= day && day <= due);
+}
+
+function projectReminderAuthor(project: number): string {
+  return `Auto: Project ${project} Reminder`;
+}
+
+// Students read published notices from their joining day in their own branch.
+router.get(
   "/student/announcements",
   requireRole("student"),
   async (req, res): Promise<void> => {
@@ -5814,34 +5850,48 @@ router.delete(
       res.status(401).json({ error: "Student session not found." });
       return;
     }
-    const moduleKeys = await studentModuleKeys(req.auth.studentId);
+    const studentId = req.auth.studentId;
+    const [student] = await db
+      .select({ joinedOn: studentsTable.dateOfJoining, leftOn: studentsTable.leftOn })
+      .from(studentsTable)
+      .where(eq(studentsTable.id, studentId));
+    const day = announcementCalendar.format(new Date());
+    if (!student || student.joinedOn > day) {
+      res.json([]);
+      return;
+    }
+    const moduleKeys = await studentModuleKeys(studentId);
+    if (moduleKeys.length === 0) {
+      res.json([]);
+      return;
+    }
+    const currentProjects = new Map(moduleKeys.map((module) => [module, currentProjectSlot(module, student.joinedOn, student.leftOn, day)]));
     const rows = await db
       .select()
       .from(announcementsTable)
       .where(
         and(
-          isNotNull(announcementsTable.publishedAt),
+          inArray(announcementsTable.module, moduleKeys),
+          sql`${announcementsTable.publishedAt} >= (${student.joinedOn}::date::timestamp AT TIME ZONE 'Asia/Kolkata')`,
           or(
             isNull(announcementsTable.studentId),
-            eq(announcementsTable.studentId, req.auth.studentId),
+            eq(announcementsTable.studentId, studentId),
           ),
         ),
       )
       .orderBy(desc(announcementsTable.publishedAt));
-    res.json(rows.filter((row) => moduleKeys.includes(row.module)).map(announcementView));
+    res.json(rows.filter((row) => {
+      if (!row.projectStartsOn) return !/^Auto: Project \d+ Reminder\b/i.test(row.authorName ?? "");
+      const slot = currentProjects.get(row.module);
+      return row.studentId === studentId && slot?.start === row.projectStartsOn && row.authorName === projectReminderAuthor(slot.project);
+    }).map(announcementView));
   },
 );
 
 // ------------------------------------------------------------ automated project reminders
 // Runs itself at boot and then hourly (see index.ts); an admin can also trigger it by hand
-// through the endpoint below. Every student is placed in a project cycle by their joining
-// date — one project every fifteen days, twelve in all — and the first time a cycle is seen
-// a notice is written for each module in their branch.
-//
-// The notice is addressed to that one student (`student_id`), so the student portal shows it
-// only to them, while staff still read it on the module's announcements list. Deduplication
-// asks "does this student already have this cycle's notice for this module", not "is today
-// exactly day 0/15/30", so a server that was down on the due day catches up on its next run.
+// through the endpoint below. Only the current project window is generated, starting from
+// each student's joining date. Each notice belongs to one student, module, and project window.
 async function extractPdfNoticeText(content: string): Promise<string> {
   const encoded = content.includes(",") ? content.slice(content.indexOf(",") + 1) : content;
   const parser = new PDFParse({ data: Buffer.from(encoded, "base64") });
@@ -5886,7 +5936,8 @@ function noticeExcerpt(text: string): string {
 }
 
 export async function runAutoProjectReminders(): Promise<{ created: number; skipped: number; date: string }> {
-  const todayIso = isoDay(new Date());
+  const now = new Date();
+  const day = announcementCalendar.format(now);
 
   const students = await db
     .select({
@@ -5914,13 +5965,14 @@ export async function runAutoProjectReminders(): Promise<{ created: number; skip
   let createdCount = 0;
   let skippedCount = 0;
 
+  const defaultBranchId = (await db.select({ id: branchesTable.id }).from(branchesTable).where(eq(branchesTable.name, "Zedking")).limit(1))[0]?.id;
   for (const student of students) {
     if (!student.dateOfJoining) {
       skippedCount++;
       continue;
     }
 
-    const studentModules = allModules.filter((m) => m.branchId === student.branchId);
+    const studentModules = allModules.filter((m) => m.branchId === (student.branchId ?? defaultBranchId));
     if (studentModules.length === 0) {
       skippedCount++;
       continue;
@@ -5928,20 +5980,13 @@ export async function runAutoProjectReminders(): Promise<{ created: number; skip
 
     let hasCurrentProject = false;
     for (const mod of studentModules) {
-      const slot = projectSchedule(mod.id, student.dateOfJoining, student.leftOn)
-        .find(({ start, due }) => start <= todayIso && todayIso <= due);
+      const slot = currentProjectSlot(mod.id, student.dateOfJoining, student.leftOn, day);
       if (!slot) continue;
       hasCurrentProject = true;
 
-      const { project, cycle, name, due } = slot;
-      const legacyReminderName = `Auto: Project ${cycle} Reminder`;
-      // Keep the old cycle-based reminder identifiable while displaying the new project number.
-      const reminderName = project === cycle ? legacyReminderName : `Auto: Project ${project} Reminder (AI plan)`;
-      const month = Math.ceil(cycle / 2);
-      const projectInMonth = cycle % 2 === 1 ? 1 : 2;
-      const title = mod.id === "ai"
-        ? `Project ${project} — ${mod.name}`
-        : `Project ${project} — ${mod.name} (Month ${month}, Project ${projectInMonth})`;
+      const { project, name, start, due } = slot;
+      const authorName = projectReminderAuthor(project);
+      const title = `Project ${project} — ${mod.name}`;
       const documentText = moduleDocuments.get(mod.id) ?? { plan: "", guidelines: "" };
       const projectDetails = projectSection(documentText.plan, project);
       const projectGuidelines = projectSection(documentText.guidelines, project);
@@ -5950,6 +5995,7 @@ export async function runAutoProjectReminders(): Promise<{ created: number; skip
         `Hi ${student.fullName},`,
         "",
         `Your ${mod.name} project, ${projectName}, is ready.`,
+        `Joining date: ${student.dateOfJoining}. Project starts on ${start}.`,
         "",
         "Project details:",
         projectDetails ? noticeExcerpt(projectDetails) : `The ${mod.name} project plan PDF is not uploaded yet.`,
@@ -5959,46 +6005,33 @@ export async function runAutoProjectReminders(): Promise<{ created: number; skip
         "",
         `Please submit by ${due}. Add your project link in Student Portal > Project.`,
       ].join("\n");
-      const existing = await db
-        .select({ id: announcementsTable.id, body: announcementsTable.body, title: announcementsTable.title, studentId: announcementsTable.studentId, authorName: announcementsTable.authorName })
-        .from(announcementsTable)
-        .where(
-          and(
-            eq(announcementsTable.module, mod.id),
-            inArray(announcementsTable.authorName, [...new Set([reminderName, legacyReminderName])]),
-          ),
-        )
-        ;
-      const forStudent = existing.filter((row) =>
-        row.studentId === student.id || (row.studentId == null && row.body.startsWith(`Hi ${student.fullName},`)),
-      );
-      const existingForStudent = forStudent.find((row) => row.authorName === reminderName) ?? forStudent[0];
-      if (existingForStudent) {
-        if (existingForStudent.body !== body || existingForStudent.title !== title || existingForStudent.studentId !== student.id || existingForStudent.authorName !== reminderName) {
-          await db
-            .update(announcementsTable)
-            .set({ title, body, authorName: reminderName, studentId: student.id, updatedAt: new Date() })
-            .where(eq(announcementsTable.id, existingForStudent.id));
-        }
-        continue;
-      }
-
-      await db.insert(announcementsTable).values({
+      const [inserted] = await db.insert(announcementsTable).values({
         module: mod.id,
         title,
         body,
-        authorName: reminderName,
-        createdBy: null,
-        publishedAt: new Date(),
-        image: null,
+        authorName,
+        publishedAt: now,
         studentId: student.id,
-      });
-      createdCount++;
+        projectStartsOn: start,
+      }).onConflictDoNothing({
+        target: [announcementsTable.studentId, announcementsTable.module, announcementsTable.authorName, announcementsTable.projectStartsOn],
+      }).returning({ id: announcementsTable.id });
+      if (inserted) {
+        createdCount++;
+      } else {
+        await db.update(announcementsTable).set({ title, body, updatedAt: now }).where(and(
+          eq(announcementsTable.studentId, student.id),
+          eq(announcementsTable.module, mod.id),
+          eq(announcementsTable.authorName, authorName),
+          eq(announcementsTable.projectStartsOn, start),
+          or(ne(announcementsTable.title, title), ne(announcementsTable.body, body)),
+        ));
+      }
     }
     if (!hasCurrentProject) skippedCount++;
   }
 
-  return { created: createdCount, skipped: skippedCount, date: todayIso };
+  return { created: createdCount, skipped: skippedCount, date: day };
 }
 
 router.post(
