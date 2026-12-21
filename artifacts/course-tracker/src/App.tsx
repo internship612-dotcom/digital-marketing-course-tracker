@@ -3278,6 +3278,7 @@ function StudentProgressSection({ base, moduleFilter }: { base: string; moduleFi
 type Announcement = {
   id: number;
   module: Module;
+  studentId?: string | null;
   title: string;
   body: string;
   authorName: string | null;
@@ -3495,7 +3496,10 @@ function NoticesByModule({ notices, emptyDetail, modules: visibleProp, actions, 
 function AnnouncementsPage({ user, scope }: { user: CurrentUser; scope: 'admin' | 'teacher' | 'branch' }) {
   const isAdmin = scope === 'admin';
   const isBranch = scope === 'branch';
+  const isTeacher = scope === 'teacher';
   const base = `/api/${scope}/announcements`;
+  const teacherStudents = useListTeacherStudents(undefined, { query: { queryKey: getListTeacherStudentsQueryKey(), enabled: isTeacher } });
+  const [recipientId, setRecipientId] = useState('');
   const [notices, setNotices] = useState<Announcement[] | null>(null);
   const [module, setModule] = useState<Module | null>(() => isAdmin || isBranch ? null : user.module ?? 'ai');
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -3522,15 +3526,24 @@ function AnnouncementsPage({ user, scope }: { user: CurrentUser; scope: 'admin' 
     if (!title.trim() && !body.trim() && !image) { setError('Enter a title, a message, or attach an image.'); return; }
     if ((isAdmin || isBranch) && selectedBranch == null) { setError('Choose a branch first.'); return; }
     setBusy(true); setError(''); setNotice('');
-    fetch(base, {
+    const target = isTeacher && recipientId ? `${base}/student/${encodeURIComponent(recipientId)}` : base;
+    fetch(target, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(isAdmin || isBranch ? { title, body, publish, image } : { title, body, publish, module, image }),
     })
-      .then((res) => { if (!res.ok) throw new Error('save failed'); })
+      .then(async (res) => {
+        if (!res.ok) throw new Error('save failed');
+        if (isTeacher && recipientId) {
+          const saved = await res.json() as Announcement;
+          if (saved.studentId !== recipientId) throw new Error('recipient mismatch');
+        }
+      })
       .then(() => {
-        setNotice(publish ? 'Published — students can read it now.' : 'Saved as a draft. Students cannot see it yet.');
-        setTitle(''); setBody(''); setImage(null); refresh();
+        setNotice(publish
+          ? recipientId ? 'Published to the selected student.' : 'Published — students can read it now.'
+          : 'Saved as a draft. Students cannot see it yet.');
+        setTitle(''); setBody(''); setImage(null); setRecipientId(''); refresh();
       })
       .catch(() => setError('We could not save that notice. Try again.'))
       .finally(() => setBusy(false));
@@ -3614,12 +3627,20 @@ function AnnouncementsPage({ user, scope }: { user: CurrentUser; scope: 'admin' 
         ? 'Notices for the module you pick below. Write one for that module, or take down something a module owner posted.'
         : isBranch
           ? `Notices for ${user.displayName} and its modules only. Publish one and it appears on every module's students' portal straight away.`
-          : `Notices for ${user.module ? moduleNames[user.module] : 'your module'} only. Publish one and it appears on your students' portal straight away.`} />
+          : `Notices for ${user.module ? moduleNames[user.module] : 'your module'} only. Publish to all students or to one selected student.`} />
 
     <section className="rounded-xl border border-border bg-card p-5">
       <p className="text-xs font-semibold text-primary">New notice</p>
       <h2 className="mt-1 font-display text-2xl font-bold">Write an announcement</h2>
       <div className="mt-5 grid gap-3">
+        {isTeacher && <label className="grid gap-1.5 text-sm font-medium">Recipient
+          <select className="h-9 rounded-md border border-input bg-card px-3 text-sm" value={recipientId} onChange={(e) => setRecipientId(e.target.value)} data-testid="select-notice-recipient">
+            <option value="">All students in this module</option>
+            {(teacherStudents.data ?? []).map((student) => <option key={student.id} value={student.id}>{student.fullName} ({student.id})</option>)}
+          </select>
+          {teacherStudents.isLoading && <span className="text-xs text-muted-foreground">Loading students…</span>}
+          {teacherStudents.isError && <span className="text-xs text-destructive">Could not load individual recipients.</span>}
+        </label>}
         {isAdmin && <label className="grid gap-1.5 text-sm font-medium">Branch<select className="h-9 rounded-md border border-input bg-card px-3 text-sm" value={branch} disabled={branchList.length === 0} onChange={(e) => { setBranch(e.target.value); setModule(null); }} data-testid="select-notice-branch"><option value="">— Select branch —</option>{branchList.map((b) => <option key={b.id} value={String(b.id)}>{b.name}</option>)}</select></label>}
         {isAdmin && selectedBranch != null && <label className="grid gap-1.5 text-sm font-medium">Module<select className="h-9 rounded-md border border-input bg-card px-3 text-sm" value={module ?? ''} onChange={(e) => setModule(e.target.value ? e.target.value as Module : null)} data-testid="select-notice-module"><option value="">— Select module —</option>{pickableModules.map((m) => <option key={m.key} value={m.key}>{m.name}</option>)}</select></label>}
         <label className="grid gap-1.5 text-sm font-medium">Title<Input placeholder="Enter notice title" value={title} onChange={(e) => setTitle(e.target.value)} maxLength={200} data-testid="input-notice-title" /></label>
@@ -3678,6 +3699,7 @@ function AnnouncementsPage({ user, scope }: { user: CurrentUser; scope: 'admin' 
                   onCancel={() => { setEditingId(null); setError(''); }}
                   onSave={(next) => saveEdit(item.id, next)}>
                   <div className="flex shrink-0 items-center gap-1.5">
+                    {isTeacher && item.studentId && <span className="rounded-full bg-muted px-2.5 py-1 text-xs font-medium" title="Individual recipient">{teacherStudents.data?.find((student) => student.id === item.studentId)?.fullName ?? 'Student'} ({item.studentId})</span>}
                     <span className={`hidden rounded-full px-2.5 py-1 font-mono-ui text-[10px] uppercase sm:inline ${item.published ? 'bg-accent/20 text-primary' : 'bg-muted text-muted-foreground'}`}>{item.published ? 'Published' : 'Draft'}</span>
                     {!item.published && <Button type="button" size="sm" onClick={() => setPublished(item.id, true)} data-testid={`button-publish-${item.id}`}>Publish</Button>}
                     <Button type="button" size="sm" variant="outline" onClick={() => { setEditingId(editingId === item.id ? null : item.id); setError(''); setNotice(''); }} data-testid={`button-edit-${item.id}`}><Pencil size={14} /> Edit</Button>

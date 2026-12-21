@@ -5390,6 +5390,7 @@ function announcementView(record: typeof announcementsTable.$inferSelect) {
   return {
     id: record.id,
     module: record.module,
+    studentId: record.studentId ?? null,
     title: record.title,
     body: record.body
       .replace(/--\s*\d+\s+of\s+\d+\s*--/gi, "")
@@ -5448,7 +5449,7 @@ router.get(
 );
 
 router.post(
-  "/teacher/announcements",
+  ["/teacher/announcements", "/teacher/announcements/student/:studentId"],
   requireRole("teacher"),
   async (req, res): Promise<void> => {
     if (!req.auth?.module) {
@@ -5460,11 +5461,23 @@ router.post(
       res.status(400).json({ error: "Enter a title and a message." });
       return;
     }
+    const studentId = typeof req.params.studentId === "string" ? req.params.studentId : null;
+    if (studentId !== null) {
+      const [student] = await db.select({ id: studentsTable.id })
+        .from(studentsTable)
+        .where(and(eq(studentsTable.id, studentId), teacherStudentScope(req)))
+        .limit(1);
+      if (!student) {
+        res.status(404).json({ error: "Student not found in your module." });
+        return;
+      }
+    }
     const publish = (req.body as { publish?: unknown })?.publish === true;
     const [record] = await db
       .insert(announcementsTable)
       .values({
         module: req.auth.module,
+        studentId,
         title: input.title,
         body: input.body,
         authorName: req.auth.displayName ?? null,
