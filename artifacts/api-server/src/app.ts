@@ -1,4 +1,4 @@
-import express, { type Express } from "express";
+import express, { type ErrorRequestHandler, type Express } from "express";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,7 +7,7 @@ import cookieParser from "cookie-parser";
 import pinoHttp from "pino-http";
 import router from "./routes";
 import { logger } from "./lib/logger";
-import { attachAuth } from "./lib/auth";
+import { attachAuth, AuthServiceError } from "./lib/auth";
 
 const app: Express = express();
 
@@ -35,7 +35,19 @@ app.use(cookieParser());
 // Profile photos travel as data URLs, well past the 100kb default.
 app.use(express.json({ limit: "12mb" }));
 app.use(express.urlencoded({ extended: true }));
-app.use(attachAuth);
+// Public pages, health checks and sign-in requests do not need an existing
+// session. Avoid database lookups for each asset and for stale cookies during login.
+app.use((req, res, next) => {
+  const publicGet = req.method === "GET" && (
+    req.path === "/api/healthz" || req.path === "/api/catalog/branches" ||
+    req.path.startsWith("/api/login-code/")
+  );
+  const publicLogin = req.method === "POST" && [
+    "/api/auth/login", "/api/auth/admin/local", "/api/auth/admin/supabase", "/api/auth/register",
+  ].includes(req.path);
+  if (!req.path.startsWith("/api/") || publicGet || publicLogin) return next();
+  return attachAuth(req, res, next);
+});
 
 app.use("/api", router);
 
@@ -87,5 +99,24 @@ if (fs.existsSync(path.join(clientDir, "index.html"))) {
     "Client build not found — serving /api only. Run the course-tracker build before deploying.",
   );
 }
+
+app.use("/api", (_req, res) => {
+  res.status(404).json({ error: "Not found." });
+});
+
+const handleApiError: ErrorRequestHandler = (error, req, res, next) => {
+  if (res.headersSent) return next(error);
+  if (error instanceof AuthServiceError) {
+    res.status(error.status).json({ error: error.message });
+    return;
+  }
+  if (error?.status === 400 || error?.status === 413) {
+    res.status(error.status).json({ error: error.status === 413 ? "Request is too large." : "Invalid request." });
+    return;
+  }
+  logger.error({ requestId: req.id, name: error?.name, code: error?.cause?.code ?? error?.code }, "API request failed");
+  res.status(503).json({ error: "The server is temporarily unavailable. Please try again shortly." });
+};
+app.use(handleApiError);
 
 export default app;

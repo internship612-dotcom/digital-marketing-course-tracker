@@ -4122,7 +4122,7 @@ router.get(
     const code = String(req.params.code ?? "")
       .trim()
       .toLowerCase();
-    if (!LOGIN_CODE_RE.test(code)) {
+    if (!LOGIN_CODE_RE.test(code) && !["ai", "dm", "sm"].includes(code)) {
       res.status(404).json({ error: "Not found." });
       return;
     }

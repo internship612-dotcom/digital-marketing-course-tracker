@@ -2,6 +2,8 @@ import { projectLabel as formatProjectLabel, projectPlanForModule, projectSchedu
 import { createPortal } from 'react-dom';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import {
+  ApiError,
+  customFetch,
   getGetCurrentUserQueryKey,
   getListAllAssessmentsQueryKey,
   getListAllAttendanceQueryKey,
@@ -93,7 +95,9 @@ import { LOGIN_THEMES, type LoginThemeKey } from './login-themes';
 import { supabase, verifyAdminPassword } from './lib/supabase';
 import { PANEL_THEME_LABELS, themeForBranch, type PanelTheme } from './themes';
 
-const queryClient = new QueryClient();
+const queryClient = new QueryClient({
+  defaultOptions: { queries: { retry: (count, error) => count < 1 && !(error instanceof ApiError && error.status < 500) } },
+});
 const modules: Module[] = ['ai', 'dm', 'sm'];
 
 // Each role has its own session cookie, so admin, module owner and student can be
@@ -134,9 +138,31 @@ function currentUserQueryKey(role: Role | null) {
   return [...getGetCurrentUserQueryKey(), role ?? 'any'];
 }
 
-function useCurrentUser() {
+function useCurrentUser(explicitRole?: Role) {
   const [location] = useLocation();
-  return useGetCurrentUser({ query: { queryKey: currentUserQueryKey(workspaceRole(location)), retry: false } });
+  const role = explicitRole ?? workspaceRole(location);
+  return useGetCurrentUser({
+    query: { queryKey: currentUserQueryKey(role), retry: false, staleTime: 30_000 },
+    request: { responseType: 'json', ...(role ? { headers: { 'x-ct-role': role } } : {}) },
+  });
+}
+
+function loginErrorMessage(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.status === 429) return 'Too many sign-in attempts. Please wait a moment and retry.';
+    if (error.status === 400 || error.status === 401 || error.status === 403) {
+      const data = error.data as { error?: unknown } | null;
+      if (typeof data?.error === 'string') return data.error;
+    }
+  }
+  return 'The server could not complete sign-in. Please check your connection and try again shortly.';
+}
+
+async function finishSignIn(user: CurrentUser, navigate: (path: string) => void) {
+  const key = currentUserQueryKey(user.role);
+  await queryClient.cancelQueries({ queryKey: key });
+  queryClient.setQueryData(key, user);
+  navigate(dashboardPath(user.role));
 }
 const moduleNames: Record<Module, string> = { ai: 'AI', dm: 'Digital marketing', sm: 'Social media' };
 const moduleShort: Record<Module, string> = { ai: 'AI', dm: 'DM', sm: 'SM' };
@@ -185,13 +211,14 @@ type ResolvedLoginCode = { type: 'branch' | 'module'; id: string; name: string; 
 
 async function resolveLoginCode(rawCode: string | null | undefined): Promise<ResolvedLoginCode | null> {
   const code = (rawCode ?? '').trim().toLowerCase();
-  if (!LOGIN_CODE_RE.test(code)) return null;
+  if (!LOGIN_CODE_RE.test(code) && !['ai', 'dm', 'sm'].includes(code)) return null;
   // The app database is the source of truth for which code belongs to which desk, so ask
   // the API first. Supabase is only the fallback for a deployment where the API is not
   // reachable; letting it answer first caused module links to open the branch login page
   // when its copy of the catalog was out of date.
   try {
-    const res = await fetch(`/api/login-code/${encodeURIComponent(code)}`);
+    const res = await fetch(`/api/login-code/${encodeURIComponent(code)}`, { signal: AbortSignal.timeout(45_000) });
+    if (res.status === 404) return null;
     if (res.ok) {
       const row = (await res.json()) as ResolvedLoginCode;
       if (row && (row.type === 'branch' || row.type === 'module')) return row;
@@ -201,7 +228,7 @@ async function resolveLoginCode(rawCode: string | null | undefined): Promise<Res
   }
   // Fallback: the SECURITY DEFINER function (no table has to be public).
   try {
-    const { data, error } = await supabase.rpc('resolve_login_code', { code });
+    const { data, error } = await supabase.rpc('resolve_login_code', { code }).abortSignal(AbortSignal.timeout(10_000));
     if (!error && data) {
       const row = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | null;
       if (row && (row.type === 'branch' || row.type === 'module')) {
@@ -217,7 +244,7 @@ async function resolveLoginCode(rawCode: string | null | undefined): Promise<Res
   } catch {
     // ignore
   }
-  return null;
+  throw new Error('The sign-in link could not be checked. Please try again.');
 }
 
 // Shown for an unknown code (or an old name-based URL). Reveals nothing about what the
@@ -289,7 +316,7 @@ const branchCatalogListeners = new Set<() => void>();
 
 function loadBranchCatalog(): Promise<void> {
   if (branchCatalogPromise) return branchCatalogPromise;
-  branchCatalogPromise = fetch('/api/catalog/branches')
+  branchCatalogPromise = fetch('/api/catalog/branches', { signal: AbortSignal.timeout(60_000) })
     .then((res) => (res.ok ? res.json() : null))
     .then((data) => {
       if (Array.isArray(data)) {
@@ -306,7 +333,8 @@ function loadBranchCatalog(): Promise<void> {
         branchCatalogListeners.forEach((fn) => fn());
       }
     })
-    .catch(() => undefined);
+    .catch(() => undefined)
+    .finally(() => { if (!branchCatalog) branchCatalogPromise = null; });
   return branchCatalogPromise;
 }
 
@@ -523,6 +551,10 @@ function ErrorState({ retry }: { retry?: () => void }) {
       {retry && <Button variant="outline" className="mt-4" onClick={retry} data-testid="button-retry"><RefreshCw /> Retry</Button>}
     </div>
   );
+}
+
+function ConnectionError({ retry }: { retry: () => void }) {
+  return <div className="grid min-h-[100dvh] place-items-center p-6"><div className="w-full max-w-md"><ErrorState retry={retry} /></div></div>;
 }
 
 function EmptyState({ title, detail, icon: Icon = ClipboardCheck }: { title: string; detail: string; icon?: typeof ClipboardCheck }) {
@@ -5422,8 +5454,8 @@ function randomPassword(length = 10) {
 }
 
 function Home() {
-  const { data: user, isLoading } = useCurrentUser();
-  const login = useLogin();
+  const { data: user } = useCurrentUser();
+  const login = useLogin({ request: { responseType: 'json' } });
   const [, setLocation] = useLocation();
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
@@ -5433,11 +5465,10 @@ function Home() {
     event.preventDefault();
     setError('');
     login.mutate({ data: { role: 'student', identifier, password } }, {
-      onSuccess: (signInUser) => { queryClient.setQueryData(currentUserQueryKey('student'), signInUser); setLocation('/student'); },
-      onError: () => setError('The credentials do not match our records.'),
+      onSuccess: (signInUser) => finishSignIn(signInUser, setLocation),
+      onError: (err) => setError(loginErrorMessage(err)),
     });
   };
-  if (isLoading) return <LoadingScreen />;
   return <AuthShell theme="student">
     <form onSubmit={handleSignIn}>
       <AuthField label="Login ID (email)" icon={UserRound} type="email" value={identifier} onChange={(e) => setIdentifier(e.target.value)} placeholder={LOGIN_THEMES.student.idPlaceholder} autoComplete="email" required data-testid="input-home-student-identifier" />
@@ -5462,20 +5493,15 @@ function AdminLoginPage() {
     setError('');
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/admin/local', {
+      const me = await customFetch<CurrentUser>('/api/auth/admin/local', {
         method: 'POST',
+        responseType: 'json',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: form.email.trim(), password: form.password }),
       });
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error((data as { error?: string }).error ?? 'Invalid credentials. Please try again.');
-      }
-      const me = await res.json();
-      queryClient.setQueryData(currentUserQueryKey('admin'), me);
-      setLocation('/admin/dashboard');
+      await finishSignIn(me, setLocation);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Invalid credentials. Please try again.');
+      setError(loginErrorMessage(err));
     } finally {
       setLoading(false);
     }
@@ -5493,11 +5519,11 @@ function AdminLoginPage() {
 
 function StudentAuthPage() {
   const [, setLocation] = useLocation();
-  const login = useLogin();
+  const login = useLogin({ request: { responseType: 'json' } });
   const [message, setMessage] = useState('');
   const [signInForm, setSignInForm] = useState({ identifier: '', password: '' });
   const branchCode = new URLSearchParams(window.location.search).get('branch');
-  const [branchLogin, setBranchLogin] = useState<{ status: 'idle' | 'loading' | 'ready' | 'missing'; branchName: string | null }>(() =>
+  const [branchLogin, setBranchLogin] = useState<{ status: 'idle' | 'loading' | 'ready' | 'missing' | 'error'; branchName: string | null }>(() =>
     branchCode ? { status: 'loading', branchName: null } : { status: 'idle', branchName: null },
   );
 
@@ -5513,7 +5539,7 @@ function StudentAuthPage() {
       setBranchLogin(branch?.type === 'branch'
         ? { status: 'ready', branchName: branch.name }
         : { status: 'missing', branchName: null });
-    });
+    }).catch(() => { if (alive) setBranchLogin({ status: 'error', branchName: null }); });
     return () => { alive = false; };
   }, [branchCode]);
 
@@ -5521,12 +5547,13 @@ function StudentAuthPage() {
     event.preventDefault();
     setMessage('');
     login.mutate({ data: { role: 'student', identifier: signInForm.identifier, password: signInForm.password } }, {
-      onSuccess: (user) => { queryClient.setQueryData(currentUserQueryKey('student'), user); setLocation(dashboardPath(user.role)); },
-      onError: () => setMessage('Invalid credentials. Please try again.'),
+      onSuccess: (user) => finishSignIn(user, setLocation),
+      onError: (err) => setMessage(loginErrorMessage(err)),
     });
   };
 
   if (branchLogin.status === 'loading') return <LoadingScreen label="Opening student sign in" />;
+  if (branchLogin.status === 'error') return <ConnectionError retry={() => window.location.reload()} />;
   if (branchLogin.status === 'missing') return <PageDoesNotExist />;
   const brandLogo = branchLogin.branchName && branchLogin.branchName.trim().toLowerCase() !== 'zedking' ? hascLogo : undefined;
 
@@ -5541,30 +5568,17 @@ function StudentAuthPage() {
 }
 
 
-function useAdminBackendSession(enabled: boolean) {
-  const { data: user, isLoading } = useCurrentUser();
-  // The exchange endpoint is gone: admin login already goes through the server, so
-  // the local admin session is the only source of truth. Ready means the current-user
-  // query finished resolving, so Protected does not redirect on first paint.
-  return { admin: user?.role === 'admin' ? user : undefined, ready: !enabled || !isLoading };
-}
-
 function Protected({ role, children }: { role: Role; children: ReactNode }) {
-  const { data: user, isLoading } = useCurrentUser();
-  const adminSession = useAdminBackendSession(role === 'admin');
+  const { data: user, isLoading, error, refetch } = useCurrentUser(role);
+  const signedOut = error instanceof ApiError && error.status === 401;
+  const unavailable = Boolean(error) && !signedOut;
   const [, setLocation] = useLocation();
   useEffect(() => {
-    if (role === 'admin') { if (adminSession.ready && !adminSession.admin) setLocation('/admin'); return; }
-    // Send them to this workspace's own sign-in, never to another role's dashboard.
-    if (!isLoading && (!user || user.role !== role)) setLocation('/');
-  }, [isLoading, user, role, adminSession, setLocation]);
-  if (role === 'admin') {
-    if (!adminSession.ready) return <LoadingScreen label="Opening your workspace" />;
-    const adminUser = adminSession.admin;
-    if (!adminUser) return <LoadingScreen label="Returning to sign in" />;
-    return <Shell user={adminUser}>{children}</Shell>;
-  }
-  if (isLoading || !user || user.role !== role) return <LoadingScreen label={user ? 'Opening your workspace' : 'Returning to sign in'} />;
+    if (!isLoading && !unavailable && (signedOut || !user || user.role !== role)) setLocation(role === 'admin' ? '/admin' : '/');
+  }, [isLoading, unavailable, signedOut, user, role, setLocation]);
+  if (isLoading) return <LoadingScreen label="Opening your workspace" />;
+  if (unavailable && !user) return <ConnectionError retry={() => void refetch()} />;
+  if (signedOut || !user || user.role !== role) return <LoadingScreen label="Returning to sign in" />;
   return <Shell user={user}>{children}</Shell>;
 }
 
@@ -5580,18 +5594,14 @@ function BranchLoginPage({ branch }: { branch: { id: number; name: string; usern
     event.preventDefault();
     setError('');
     setLoading(true);
-    fetch('/api/auth/login', {
+    customFetch<CurrentUser>('/api/auth/login', {
       method: 'POST',
+      responseType: 'json',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ role: 'branch', identifier: userId.trim(), password }),
     })
-      .then((res) => res.json().then((data) => ({ ok: res.ok, data })))
-      .then(({ ok, data }) => {
-        if (!ok) throw new Error((data as { error?: string })?.error ?? 'Invalid credentials.');
-        queryClient.setQueryData(currentUserQueryKey('branch'), data);
-        setLocation('/branch');
-      })
-      .catch((err: Error) => setError(err.message))
+      .then((data) => finishSignIn(data, setLocation))
+      .catch((err: unknown) => setError(loginErrorMessage(err)))
       .finally(() => setLoading(false));
   };
   if (branch) {
@@ -7004,15 +7014,15 @@ function TeacherPageFromRoute() {
 }
 
 function ModulePanel({ panel, loginAllowed = true }: { panel: Module; loginAllowed?: boolean }) {
-  const { data: user, isLoading } = useCurrentUser();
+  const { data: user, isLoading } = useCurrentUser('teacher');
   const [, setLocation] = useLocation();
-  const login = useLogin();
+  const login = useLogin({ request: { responseType: 'json' } });
   const branches = useBranches();
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
 
-  if (isLoading) return <LoadingScreen label="Opening your workspace" />;
+  if (isLoading && !loginAllowed) return <LoadingScreen label="Opening your workspace" />;
   if (user?.role === 'teacher' && user.module === panel) return <Shell user={user}><TeacherPage user={user} /></Shell>;
   // /admin/<module> is a legacy URL: an already-signed-in module owner still reaches
   // their desk, but anyone else gets the 404 — the login form now lives only at /<code>.
@@ -7022,11 +7032,8 @@ function ModulePanel({ panel, loginAllowed = true }: { panel: Module; loginAllow
     event.preventDefault();
     setError('');
     login.mutate({ data: { role: 'teacher', identifier, password } }, {
-      onSuccess: (signInUser) => {
-        queryClient.setQueryData(currentUserQueryKey('teacher'), signInUser);
-        setLocation('/teacher');
-      },
-      onError: () => setError('These credentials are not valid for this panel.'),
+      onSuccess: (signInUser) => finishSignIn(signInUser, setLocation),
+      onError: (err) => setError(loginErrorMessage(err)),
     });
   };
 
@@ -7097,16 +7104,17 @@ function AdminBranchModuleReportRoute() {
 function LoginCodeRoute() {
   const params = useParams<{ code: string }>();
   const raw = (params.code ?? '').toLowerCase();
-  const [state, setState] = useState<{ status: 'loading' | 'found' | 'missing'; data: ResolvedLoginCode | null }>({ status: 'loading', data: null });
+  const [state, setState] = useState<{ status: 'loading' | 'found' | 'missing' | 'error'; data: ResolvedLoginCode | null }>({ status: 'loading', data: null });
   useEffect(() => {
     let alive = true;
     setState({ status: 'loading', data: null });
     void resolveLoginCode(raw).then((data) => {
       if (alive) setState({ status: data ? 'found' : 'missing', data });
-    });
+    }).catch(() => { if (alive) setState({ status: 'error', data: null }); });
     return () => { alive = false; };
   }, [raw]);
   if (state.status === 'loading') return <LoadingScreen label="Opening your workspace" />;
+  if (state.status === 'error') return <ConnectionError retry={() => window.location.reload()} />;
   if (state.status === 'missing' || !state.data) return <PageDoesNotExist />;
   if (state.data.type === 'branch') return <BranchLoginPage branch={{ id: Number(state.data.id), name: state.data.name }} />;
   return <ModulePanel panel={state.data.id as Module} />;

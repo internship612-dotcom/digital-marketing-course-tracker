@@ -1,5 +1,5 @@
 import { Router, type IRouter } from "express";
-import { desc, eq } from "drizzle-orm";
+import { desc, eq, or } from "drizzle-orm";
 import {
   db,
   adminsTable,
@@ -36,6 +36,24 @@ import {
 
 const router: IRouter = Router();
 
+// Supabase verifies the designated institute administrator. Older databases may
+// already have the unique AI admin mapping under a different local username.
+// Reuse that row so existing records and their admin references stay intact.
+async function supabaseAdminMapping(email: string) {
+  const findMapping = async () => {
+    const rows = await db.select({ id: adminsTable.id, username: adminsTable.username, module: adminsTable.module })
+      .from(adminsTable)
+      .where(or(eq(adminsTable.username, email), eq(adminsTable.username, "admin"), eq(adminsTable.module, "ai")));
+    return rows.find((row) => row.username === email)
+      ?? rows.find((row) => row.username === "admin")
+      ?? rows.find((row) => row.module === "ai");
+  };
+  const existing = await findMapping();
+  if (existing) return existing;
+  await ensureDefaultAdmin();
+  return findMapping();
+}
+
 router.get("/auth/me", async (req, res): Promise<void> => {
   if (!req.auth) {
     res.status(401).json({ error: "Not signed in." });
@@ -50,7 +68,6 @@ router.post("/auth/login", async (req, res): Promise<void> => {
     res.status(400).json({ error: "Enter a valid role, identifier, and password." });
     return;
   }
-  await ensureDefaultAdmin();
   const { role, identifier, password } = parsed.data;
   let context:
     | {
@@ -66,6 +83,7 @@ router.post("/auth/login", async (req, res): Promise<void> => {
     | undefined;
 
   if (role === "admin") {
+    await ensureDefaultAdmin();
     const [admin] = await db
       .select()
       .from(adminsTable)
@@ -85,7 +103,7 @@ router.post("/auth/login", async (req, res): Promise<void> => {
     }
   } else if (role === "teacher") {
     const [teacher] = await db
-      .select()
+      .select({ id: teachersTable.id, displayName: teachersTable.displayName, module: teachersTable.module, passwordHash: teachersTable.passwordHash })
       .from(teachersTable)
       .where(eq(teachersTable.username, identifier.trim()))
       .limit(1);
@@ -103,7 +121,7 @@ router.post("/auth/login", async (req, res): Promise<void> => {
     }
   } else if (role === "branch") {
     const [branch] = await db
-      .select()
+      .select({ id: branchesTable.id, name: branchesTable.name, passwordHash: branchesTable.passwordHash })
       .from(branchesTable)
       .where(eq(branchesTable.username, identifier.trim()))
       .limit(1);
@@ -121,7 +139,7 @@ router.post("/auth/login", async (req, res): Promise<void> => {
     }
   } else {
     const [student] = await db
-      .select()
+      .select({ id: studentsTable.id, fullName: studentsTable.fullName, email: studentsTable.email, branchId: studentsTable.branchId, passwordHash: studentsTable.passwordHash })
       .from(studentsTable)
       .where(eq(studentsTable.email, normalizeEmail(identifier)))
       .limit(1);
@@ -288,24 +306,12 @@ router.post("/auth/admin/supabase", async (req, res): Promise<void> => {
     res.status(400).json({ error: "Enter a valid admin session token." });
     return;
   }
-  await ensureDefaultAdmin();
   const email = await resolveSupabaseUserEmail(parsed.data.token);
   if (!email || email !== ADMIN_SUPABASE_EMAIL) {
     res.status(401).json({ error: "This account is not an administrator." });
     return;
   }
-  let [admin] = await db
-    .select()
-    .from(adminsTable)
-    .where(eq(adminsTable.username, email))
-    .limit(1);
-  if (!admin) {
-    [admin] = await db
-      .select()
-      .from(adminsTable)
-      .where(eq(adminsTable.username, "admin"))
-      .limit(1);
-  }
+  const admin = await supabaseAdminMapping(email);
   if (!admin) {
     res.status(500).json({ error: "No admin account is configured." });
     return;
@@ -329,24 +335,11 @@ router.post("/auth/admin/supabase", async (req, res): Promise<void> => {
 router.post("/auth/admin/local", async (req, res): Promise<void> => {
   const email = typeof req.body?.email === "string" ? normalizeEmail(req.body.email) : "";
   const password = typeof req.body?.password === "string" ? req.body.password : "";
-  const grant = email && password ? await supabasePasswordGrant(email, password) : null;
-  if (!grant || email !== ADMIN_SUPABASE_EMAIL) {
+  if (!email || !password || email !== ADMIN_SUPABASE_EMAIL || !(await supabasePasswordGrant(email, password))) {
     res.status(401).json({ error: "Invalid credentials." });
     return;
   }
-  await ensureDefaultAdmin();
-  let [admin] = await db
-    .select()
-    .from(adminsTable)
-    .where(eq(adminsTable.username, email))
-    .limit(1);
-  if (!admin) {
-    [admin] = await db
-      .select()
-      .from(adminsTable)
-      .where(eq(adminsTable.username, "admin"))
-      .limit(1);
-  }
+  const admin = await supabaseAdminMapping(email);
   if (!admin) {
     res.status(500).json({ error: "No admin account is configured." });
     return;
@@ -382,17 +375,12 @@ router.patch(
       res.status(404).json({ error: "Admin account not found." });
       return;
     }
-    // Verify via Supabase first — that is what the user actually signs in with. Fall
-    // back to the local hash only when Supabase is unreachable.
+    // Verify against the identity service used for admin sign-in.
     const email = req.auth.email ?? ADMIN_SUPABASE_EMAIL;
     const grant = await supabasePasswordGrant(email, parsed.data.currentPassword);
     if (!grant) {
-      if (!(await verifyPassword(parsed.data.currentPassword, admin.passwordHash))) {
-        res.status(400).json({ error: "The current password is incorrect." });
-        return;
-      }
-      // Supabase unreachable but the local password still matches: let the change
-      // through locally, and the admins hash below stays the single source.
+      res.status(400).json({ error: "The current password is incorrect." });
+      return;
     } else {
       const updated = await supabaseUpdatePassword(grant.accessToken, parsed.data.newPassword);
       if (!updated) {
@@ -421,23 +409,13 @@ router.post(
       res.status(400).json({ error: "Enter your password to continue." });
       return;
     }
-    // Admin credential lives in Supabase; verify via a sign-in grant. Falls back to
-    // the local stored hash only when Supabase is unreachable.
+    // Admin credential lives in Supabase; verify via a sign-in grant.
     const email = req.auth.email ?? ADMIN_SUPABASE_EMAIL;
     if (await supabasePasswordGrant(email, password)) {
       res.sendStatus(204);
       return;
     }
-    const [admin] = await db
-      .select()
-      .from(adminsTable)
-      .where(eq(adminsTable.id, Number(req.auth.userId)))
-      .limit(1);
-    if (!admin || !(await verifyPassword(password, admin.passwordHash))) {
-      res.status(400).json({ error: "The password is incorrect." });
-      return;
-    }
-    res.sendStatus(204);
+    res.status(400).json({ error: "The password is incorrect." });
   },
 );
 

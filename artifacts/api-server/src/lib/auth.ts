@@ -7,7 +7,7 @@ import {
 } from "node:crypto";
 import { promisify } from "node:util";
 import type { NextFunction, Request, Response } from "express";
-import { and, eq, gt } from "drizzle-orm";
+import { and, eq, gt, or } from "drizzle-orm";
 import {
   adminsTable,
   branchesTable,
@@ -30,21 +30,32 @@ export const ADMIN_SUPABASE_EMAIL = (
   process.env.SUPABASE_ADMIN_EMAIL ?? "zedkingservice@gmail.com"
 ).toLowerCase();
 
+export class AuthServiceError extends Error {
+  constructor(public readonly status = 503) {
+    super(status === 429
+      ? "Too many sign-in attempts. Please wait a moment and try again."
+      : "The sign-in service is temporarily unavailable. Please try again shortly.");
+  }
+}
+
 export async function resolveSupabaseUserEmail(
   token: string,
 ): Promise<string | null> {
   const response = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+    signal: AbortSignal.timeout(15_000),
     headers: {
       apikey: SUPABASE_ANON_KEY,
       Authorization: `Bearer ${token}`,
     },
   });
-  if (!response.ok) return null;
+  if (response.status === 401 || response.status === 403) return null;
+  if (!response.ok) throw new AuthServiceError(response.status === 429 ? 429 : 503);
   const user = (await response.json()) as { email?: string | null };
   return user.email ? normalizeEmail(user.email) : null;
 }
 
-// Returns an access token when Supabase accepts the email/password, else null. The
+// Returns an access token when Supabase accepts the email/password, null for rejected
+// credentials, and throws when the identity service is unavailable. The
 // browser never talks to Supabase directly — every admin auth step is proxied here
 // so the network log only ever shows first-party requests.
 export async function supabasePasswordGrant(
@@ -56,6 +67,7 @@ export async function supabasePasswordGrant(
       `${SUPABASE_URL}/auth/v1/token?grant_type=password`,
       {
         method: "POST",
+        signal: AbortSignal.timeout(15_000),
         headers: {
           apikey: SUPABASE_ANON_KEY,
           "Content-Type": "application/json",
@@ -63,13 +75,19 @@ export async function supabasePasswordGrant(
         body: JSON.stringify({ email, password }),
       },
     );
-    if (!response.ok) return null;
-    const data = (await response.json()) as { access_token?: string };
-    return typeof data.access_token === "string"
-      ? { accessToken: data.access_token }
-      : null;
-  } catch {
-    return null;
+    if (response.status === 429) throw new AuthServiceError(429);
+    const data = (await response.json()) as { access_token?: string; error_code?: string; code?: string; msg?: string };
+    if (!response.ok) {
+      const code = data.error_code ?? data.code;
+      if (code === "invalid_credentials" || code === "email_not_confirmed" || code === "user_banned") return null;
+      if (response.status === 400 && data.msg === "Invalid login credentials") return null;
+      throw new AuthServiceError();
+    }
+    if (typeof data.access_token !== "string") throw new AuthServiceError();
+    return { accessToken: data.access_token };
+  } catch (error) {
+    if (error instanceof AuthServiceError) throw error;
+    throw new AuthServiceError();
   }
 }
 
@@ -80,6 +98,7 @@ export async function supabaseUpdatePassword(
   try {
     const response = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
       method: "PUT",
+      signal: AbortSignal.timeout(15_000),
       headers: {
         apikey: SUPABASE_ANON_KEY,
         "Content-Type": "application/json",
@@ -296,7 +315,7 @@ async function sessionContext(
 ): Promise<AuthContext | null> {
   if (session.role === "admin") {
     const [admin] = await db
-      .select()
+      .select({ id: adminsTable.id, displayName: adminsTable.displayName, module: adminsTable.module })
       .from(adminsTable)
       .where(eq(adminsTable.id, Number(session.userId)))
       .limit(1);
@@ -314,7 +333,7 @@ async function sessionContext(
   }
   if (session.role === "branch") {
     const [branch] = await db
-      .select()
+      .select({ id: branchesTable.id, name: branchesTable.name })
       .from(branchesTable)
       .where(eq(branchesTable.id, Number(session.userId)))
       .limit(1);
@@ -332,7 +351,7 @@ async function sessionContext(
   }
   if (session.role === "teacher") {
     const [teacher] = await db
-      .select()
+      .select({ id: teachersTable.id, displayName: teachersTable.displayName, module: teachersTable.module })
       .from(teachersTable)
       .where(eq(teachersTable.id, Number(session.userId)))
       .limit(1);
@@ -349,7 +368,7 @@ async function sessionContext(
       : null;
   }
   const [student] = await db
-    .select()
+    .select({ id: studentsTable.id, fullName: studentsTable.fullName, email: studentsTable.email, branchId: studentsTable.branchId })
     .from(studentsTable)
     .where(eq(studentsTable.id, session.userId))
     .limit(1);
@@ -418,7 +437,7 @@ export async function ensureDefaultAdmin(): Promise<void> {
   const existing = await db
     .select({ id: adminsTable.id })
     .from(adminsTable)
-    .where(eq(adminsTable.username, "admin"))
+    .where(or(eq(adminsTable.username, "admin"), eq(adminsTable.module, "ai")))
     .limit(1);
   if (existing.length > 0) return;
 
@@ -441,7 +460,7 @@ export async function ensureDefaultAdmin(): Promise<void> {
     passwordHash: await hashPassword(password),
     displayName: "AI Admin",
     module: "ai",
-  });
+  }).onConflictDoNothing();
 }
 
 export function publicUser(context: AuthContext) {

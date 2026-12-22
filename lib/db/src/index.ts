@@ -53,10 +53,18 @@ function poolConfigFrom(url: string) {
 
 export const pool = new Pool({
   ...poolConfigFrom(connectionString),
+  // Bound connection attempts, including waiting for a free pool connection.
+  connectionTimeoutMillis: 15_000,
   // Supabase terminates TLS at a pooler whose certificate does not match the host name
   // it is reached on, so verification is switched off. The connection is still
   // encrypted; this only skips checking who is on the other end.
   ...(needsSsl(connectionString) ? { ssl: { rejectUnauthorized: false } } : {}),
+});
+// A hosted database can disconnect idle clients during maintenance. The pool
+// discards those clients and reconnects on demand; an unhandled error would
+// otherwise terminate the entire API process.
+pool.on("error", (error) => {
+  console.error("[db] Idle database connection lost:", error.message);
 });
 export const db = drizzle(pool, { schema });
 
