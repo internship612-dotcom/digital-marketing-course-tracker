@@ -2863,8 +2863,7 @@ function StatusIcon({ ok, kind, studentId, pending = 0 }: { ok: boolean; kind: '
 
 type RowStatus = { attendance: boolean; marks: boolean; attendancePending: number; marksPending: number };
 
-// One row per student, every field on that row. Wide on purpose — the table scrolls
-// sideways rather than wrapping a student onto a second line.
+// Keep one row per student. Only the optional course status note wraps.
 function StudentTable({ students, action, actionLabel = 'Actions', statusFor, onRowClick, testIdPrefix }: { students: Student[]; action: (student: Student) => ReactNode; actionLabel?: ReactNode; statusFor?: (student: Student) => RowStatus; onRowClick?: (student: Student) => void; testIdPrefix: string }) {
   return <div className="overflow-x-auto">
     <table className="w-full min-w-[1420px] text-left text-sm">
@@ -2889,7 +2888,7 @@ function StudentTable({ students, action, actionLabel = 'Actions', statusFor, on
           <td className="whitespace-nowrap py-6 pr-4 text-xs text-muted-foreground">{index + 1}</td>
           <td className="whitespace-nowrap py-6 pr-4 font-mono-ui text-xs text-muted-foreground">{student.id}</td>
           <td className="whitespace-nowrap py-6 pr-4"><StudentAvatar student={student} /></td>
-          <td className="whitespace-nowrap py-6 pr-4 font-semibold group-hover:text-primary">{student.fullName}{student.leftOn ? <span className={`ml-2 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${courseStatusBadge(student.leftReason).tone}`} title={`Last day ${student.leftOn} · ${student.leftReason ?? ''}`} data-testid={`badge-left-${student.id}`}>{courseStatusBadge(student.leftReason).label}</span> : null}</td>
+          <StudentNameCell student={student} />
           <td className="whitespace-nowrap py-6 pr-4 text-xs text-muted-foreground">{student.fathersName}</td>
           <td className="whitespace-nowrap py-6 pr-4 text-xs text-muted-foreground">{student.course}</td>
           <td className="whitespace-nowrap py-6 pr-4 font-mono-ui text-xs text-muted-foreground">{joinedOn(student.dateOfJoining)}</td>
@@ -5047,23 +5046,50 @@ function StudentDetailPage({ scope }: { scope: 'admin' | 'teacher' | 'branch' })
   </>;
 }
 
-// "Course status": a student who left, completed the course, got placed in a job, or ended
-// for another reason gets a last day and that status. Their data up to that day stays;
-// after it they leave the attendance register, the project lists and the desk counts (the
-// student list keeps them with a status badge). Stored in `left_reason` as the status
-// label (plus an optional note), so no schema change. Kept apart from the free-text remark
-// on purpose, so an ordinary note never hides a student.
-const LEFT_REASONS = ['Left the course', 'Completed course', 'Job placement done', 'Other'] as const;
-// Short badge for the student list. Older rows say "Passout" / "Dropout".
-function courseStatusBadge(reason: string | null | undefined): { label: string; tone: string } {
-  const r = String(reason ?? '').toLowerCase();
-  if (r.startsWith('completed') || r.startsWith('passout')) return { label: 'Completed', tone: 'bg-emerald-500/15 text-emerald-700' };
-  if (r.startsWith('job placement')) return { label: 'Placed', tone: 'bg-sky-500/15 text-sky-700' };
-  if (r.startsWith('other')) return { label: 'Other', tone: 'bg-muted text-muted-foreground' };
-  return { label: 'Left', tone: 'bg-amber-500/15 text-amber-700' };
+// The API saves the status and optional note together in left_reason.
+const LEFT_REASONS = ['Course Complete', 'Job Placement', 'Internship', 'Other'] as const;
+const statusSeparator = ' — ';
+// Keep the combined reason within the API's 300-character limit even if the status changes.
+const statusNoteLimit = 300 - Math.max(...LEFT_REASONS.map((label) => label.length)) - statusSeparator.length;
+
+function courseStatusBadge(reason: string | null | undefined) {
+  const stored = reason?.trim() ?? '';
+  const splitAt = stored.indexOf(statusSeparator);
+  const status = (splitAt < 0 ? stored : stored.slice(0, splitAt)).trim().toLowerCase();
+  const note = splitAt < 0 ? '' : stored.slice(splitAt + statusSeparator.length).trim();
+  switch (status) {
+    case 'course complete':
+    case 'completed course':
+    case 'passout':
+      return { label: 'Course Complete', tone: 'bg-emerald-500/15 text-emerald-700', note };
+    case 'job placement':
+    case 'job placement done':
+      return { label: 'Job Placement', tone: 'bg-sky-500/15 text-sky-700', note };
+    case 'internship':
+      return { label: 'Internship', tone: 'bg-violet-500/15 text-violet-700', note };
+    case 'other':
+      return { label: 'Other', tone: 'bg-muted text-muted-foreground', note };
+    default:
+      return { label: 'Left', tone: 'bg-amber-500/15 text-amber-700', note };
+  }
 }
+
+function StudentNameCell({ student }: { student: Student }) {
+  const status = student.leftOn ? courseStatusBadge(student.leftReason) : null;
+  return <td className="whitespace-nowrap py-6 pr-4">
+    <span className="font-semibold group-hover:text-primary">{student.fullName}</span>
+    {status && <span
+      className={`ml-2 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${status.tone}`}
+      title={`Last day ${student.leftOn}`}
+      data-testid={`badge-left-${student.id}`}
+    >{status.label}</span>}
+    {status?.note && <p className="mt-1 max-w-xs whitespace-normal break-words text-xs text-muted-foreground" data-testid={`left-note-${student.id}`}>{status.note}</p>}
+  </td>;
+}
+
 function LeftCourseSection({ student, base, onSaved }: { student: Student; base: string; onSaved: (next: Student) => void }) {
   const leftOn = student.leftOn ?? null;
+  const status = courseStatusBadge(student.leftReason);
   const [reason, setReason] = useState<(typeof LEFT_REASONS)[number] | ''>('');
   const [note, setNote] = useState('');
   const [lastDay, setLastDay] = useState(todayIso);
@@ -5081,7 +5107,7 @@ function LeftCourseSection({ student, base, onSaved }: { student: Student; base:
       .catch(() => setError('Could not save. Try again.'))
       .finally(() => setBusy(false));
   };
-  const fullReason = reason === '' ? '' : note.trim() ? `${reason} — ${note.trim()}` : reason;
+  const fullReason = note.trim() ? `${reason}${statusSeparator}${note.trim()}` : reason;
   const joined = String(student.dateOfJoining ?? '').slice(0, 10);
 
   return <div className="mt-6 border-t border-border pt-5" data-testid="section-left-course">
@@ -5089,15 +5115,16 @@ function LeftCourseSection({ student, base, onSaved }: { student: Student; base:
     <h3 className="mt-1 font-display text-xl font-bold">Course status</h3>
     {leftOn ? <>
       <p className="mt-3 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm" data-testid="status-left-course">
-        <span className={`mr-2 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${courseStatusBadge(student.leftReason).tone}`}>{courseStatusBadge(student.leftReason).label}</span>
-        <strong>Last day {leftOn}</strong> · {student.leftReason}
+        <span className={`mr-2 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${status.tone}`}>{status.label}</span>
+        <strong>Last day {leftOn}</strong>
+        {status.note && <span className="mt-1 block break-words">{status.note}</span>}
         <span className="mt-1 block text-xs text-muted-foreground">Attendance and projects are kept up to this day. After it the student no longer appears in the attendance register, Mark Assessment or the desk counts.</span>
       </p>
       <div className="mt-3 flex justify-end">
         <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => send({ leftOn: null })} data-testid="button-undo-left">{busy ? 'Saving…' : 'Undo — back on the course'}</Button>
       </div>
     </> : <>
-      <p className="mt-2 text-sm text-muted-foreground">Use this when the student leaves the course, completes it, gets a job placement, or stops for another reason. Everything up to the last day stays saved; after it they drop out of the attendance and project lists.</p>
+      <p className="mt-2 text-sm text-muted-foreground">Choose a status and the last day on the course. Attendance and projects stay saved through that day. After it, the student leaves the attendance register and project lists.</p>
       <div className="mt-4 grid gap-3 sm:grid-cols-2">
         <label className="grid gap-1.5 text-sm font-medium">Status
           <Select value={reason === '' ? undefined : reason} onValueChange={(value) => setReason(value as (typeof LEFT_REASONS)[number])}>
@@ -5111,10 +5138,10 @@ function LeftCourseSection({ student, base, onSaved }: { student: Student; base:
           <Input type="date" className="h-9" value={lastDay} min={joined || undefined} onChange={(e) => setLastDay(e.target.value)} data-testid="input-left-date" />
         </label>
       </div>
-      <Input className="mt-3" placeholder={reason === 'Other' ? 'Write the reason (required for Other)' : reason === 'Job placement done' ? 'Company / job role (optional)' : 'Note (optional)'} value={note} onChange={(e) => setNote(e.target.value)} data-testid="input-left-note" />
+      <Input className="mt-3" placeholder="Note (optional)" maxLength={statusNoteLimit} value={note} onChange={(e) => setNote(e.target.value)} data-testid="input-left-note" />
       {!confirming
         ? <div className="mt-3 flex justify-end">
-          <Button type="button" size="sm" variant="destructive" disabled={reason === '' || !lastDay || (reason === 'Other' && !note.trim())} onClick={() => setConfirming(true)} data-testid="button-mark-left">Save status</Button>
+          <Button type="button" size="sm" variant="destructive" disabled={reason === '' || !lastDay} onClick={() => setConfirming(true)} data-testid="button-mark-left">Save status</Button>
         </div>
         : <div className="mt-3 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm" data-testid="confirm-left">
           <p>Set <strong>{student.fullName}</strong> to <strong>{fullReason}</strong> with last day <strong>{lastDay}</strong>? Data up to that day stays; after it they leave the attendance register and project lists. You can undo this later.</p>
