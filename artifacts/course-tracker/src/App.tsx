@@ -2015,6 +2015,11 @@ function shortDate(iso: string): string {
 type RegisterRow = Student & { week: number | null; eligible: boolean; present: boolean; leave: boolean; recorded: boolean; markedToday?: boolean };
 type Mark = 'present' | 'absent' | 'leave';
 
+function registerMark(row: RegisterRow): Mark | undefined {
+  if (!row.eligible || !row.markedToday) return;
+  return row.leave ? 'leave' : row.present ? 'present' : 'absent';
+}
+
 // A month grid behind a calendar icon, so any past day can be picked without a native
 // <input type="date"> — that one renders in the browser's own locale and puts the month
 // first, which is not the order this app uses anywhere else.
@@ -2258,13 +2263,11 @@ function AttendanceRegisterPage({ user }: { user: CurrentUser }) {
         if (!ok) { setError('Could not open the register for this date.'); setRows([]); return; }
         const list = data as RegisterRow[];
         setRows(list);
-        // Saved rows come back showing what was recorded; the rest start grey. Every
-        // row stays tickable, so a saved day can be changed and saved again. Only the
-        // rows where THIS day was actually saved get a chip — otherwise a student whose
-        // week row merely exists from another day's entry would show 'absent'.
-        setMarks(Object.fromEntries(list
-          .filter((r) => r.eligible && r.recorded && r.markedToday)
-          .map((r) => [r.id, r.leave ? 'leave' : r.present ? 'present' : 'absent'] as const)));
+        setEditingOne({});
+        setMarks(Object.fromEntries(list.flatMap((row) => {
+          const mark = registerMark(row);
+          return mark ? [[row.id, mark]] : [];
+        })));
       })
       .catch(() => { if (alive) { setError('Could not open the register for this date.'); setRows([]); } });
     return () => { alive = false; };
@@ -2296,35 +2299,41 @@ function AttendanceRegisterPage({ user }: { user: CurrentUser }) {
   const touchedIds = presentIds.length + absentIds.length + leaveIds.length;
   const untouched = eligible.length - touchedIds;
 
-  const markable = sunday ? 0 : eligible.length;
+  const editable = shown.filter((row) => row.eligible && (!row.markedToday || editingOne[row.id]));
+  const markable = sunday ? 0 : editable.length;
   const setAll = (mark: Mark | undefined) => setMarks((v) => {
-    if (mark) return { ...v, ...Object.fromEntries(eligible.map((row) => [row.id, mark])) };
-    const cleared = new Set(eligible.map((row) => row.id));
-    return Object.fromEntries(Object.entries(v).filter(([id]) => !cleared.has(id)));
+    const next = { ...v };
+    for (const row of editable) {
+      if (mark) next[row.id] = mark;
+      else delete next[row.id];
+    }
+    return next;
   });
 
+  const changes = eligible.filter((row) => marks[row.id] && marks[row.id] !== registerMark(row));
   const save = () => {
-    if (touchedIds === 0) { setError('Mark at least one student P, A or L before saving.'); return; }
+    if (!changes.length) { setError('Mark at least one student P, A or L before saving.'); return; }
+    const idsFor = (mark: Mark) => changes.filter((row) => marks[row.id] === mark).map((row) => row.id);
     setSaving(true); setError(''); setNotice('');
     fetch('/api/teacher/attendance/day', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ date, present: presentIds, absent: absentIds, leave: leaveIds }),
+      body: JSON.stringify({ date, present: idsFor('present'), absent: idsFor('absent'), leave: idsFor('leave') }),
     })
       .then((res) => res.json().then((data) => ({ ok: res.ok, data })))
       .then(({ ok, data }) => {
         if (!ok) throw new Error('save failed');
         const body = data as { saved: number; skipped?: number };
-        setNotice(`Saved for ${longDate(date)} — ${presentIds.length} present, ${absentIds.length} absent, ${leaveIds.length} on leave${untouched ? `, ${untouched} left blank` : ''}. You can still go back and change any row.`);
+        setNotice(`Saved ${body.saved} mark(s) for ${longDate(date)}. ${untouched} left blank.`);
         setReloadToken((v) => v + 1);
       })
       .catch(() => setError('Could not save the register. Try again.'))
       .finally(() => setSaving(false));
   };
 
-const saveOne = async (studentId: string, mark: Mark) => {
+  const saveOne = async (studentId: string, mark: Mark) => {
     const row = rows?.find((r) => r.id === studentId);
-    if (!row || !row.eligible) return;
+    if (!row || !row.eligible || saving || savingOne[studentId]) return;
     setSavingOne((v) => ({ ...v, [studentId]: true }));
     setError(''); setNotice('');
     try {
@@ -2350,7 +2359,7 @@ const saveOne = async (studentId: string, mark: Mark) => {
       kicker={`Teacher / ${user.module ? moduleNames[user.module] : 'module desk'}`}
       title="Mark Attendance"
       detail=""
-      action={<div className="flex items-center justify-end gap-2"><Button type="button" onClick={save} disabled={saving || rows == null || sunday || event != null || classCancellation != null || markable === 0} data-testid="button-save-register">{saving ? 'Saving…' : <><Check size={15} /> Save attendance</>}</Button><MonthlyStudentAttendancePanel moduleId={user.module ?? ''} moduleLabel={user.module ? (moduleNames[user.module] ?? user.module) : 'module'} students={all} /></div>}
+      action={<div className="flex items-center justify-end gap-2"><Button type="button" onClick={save} disabled={saving || rows == null || sunday || event != null || classCancellation != null || !changes.length || Object.values(savingOne).some(Boolean)} data-testid="button-save-register">{saving ? 'Saving…' : <><Check size={15} /> Save attendance</>}</Button><MonthlyStudentAttendancePanel onSaved={() => setReloadToken((v) => v + 1)} moduleId={user.module ?? ''} moduleLabel={user.module ? (moduleNames[user.module] ?? user.module) : 'module'} students={all} /></div>}
     />
 
     <section className="mb-5 flex flex-col gap-3 rounded-xl border border-border bg-card p-4 sm:flex-row sm:items-center sm:justify-between">
@@ -2471,10 +2480,10 @@ const saveOne = async (studentId: string, mark: Mark) => {
                 <th className="py-2 text-right font-semibold">
                   <span className="mr-2 align-middle">Attendance</span>
                   <span className="inline-flex items-center gap-1">
-                    <button type="button" onClick={() => setAll('present')} disabled={sunday || markable === 0} className="rounded-full border border-border px-2 py-0.5 text-[10px] font-bold transition hover:border-emerald-600 hover:text-emerald-700 disabled:opacity-40" data-testid="button-all-present">All P</button>
-                    <button type="button" onClick={() => setAll('absent')} disabled={sunday || markable === 0} className="rounded-full border border-border px-2 py-0.5 text-[10px] font-bold transition hover:border-destructive hover:text-destructive disabled:opacity-40" data-testid="button-all-absent">All A</button>
-                    <button type="button" onClick={() => setAll('leave')} disabled={sunday || markable === 0} className="rounded-full border border-border px-2 py-0.5 text-[10px] font-bold transition hover:border-amber-500 hover:text-amber-700 disabled:opacity-40" data-testid="button-all-leave">All L</button>
-                    <button type="button" onClick={() => setAll(undefined)} disabled={sunday || markable === 0} className="rounded-full border border-border px-2 py-0.5 text-[10px] font-bold transition hover:border-foreground/40 hover:text-foreground disabled:opacity-40" data-testid="button-clear-marks">Clear</button>
+                    <button type="button" onClick={() => setAll('present')} disabled={saving || sunday || markable === 0} className="rounded-full border border-border px-2 py-0.5 text-[10px] font-bold transition hover:border-emerald-600 hover:text-emerald-700 disabled:opacity-40" data-testid="button-all-present">All P</button>
+                    <button type="button" onClick={() => setAll('absent')} disabled={saving || sunday || markable === 0} className="rounded-full border border-border px-2 py-0.5 text-[10px] font-bold transition hover:border-destructive hover:text-destructive disabled:opacity-40" data-testid="button-all-absent">All A</button>
+                    <button type="button" onClick={() => setAll('leave')} disabled={saving || sunday || markable === 0} className="rounded-full border border-border px-2 py-0.5 text-[10px] font-bold transition hover:border-amber-500 hover:text-amber-700 disabled:opacity-40" data-testid="button-all-leave">All L</button>
+                    <button type="button" onClick={() => setAll(undefined)} disabled={saving || sunday || markable === 0} className="rounded-full border border-border px-2 py-0.5 text-[10px] font-bold transition hover:border-foreground/40 hover:text-foreground disabled:opacity-40" data-testid="button-clear-marks">Clear</button>
                   </span>
                 </th>
               </tr>
@@ -2500,12 +2509,12 @@ const saveOne = async (studentId: string, mark: Mark) => {
                        </div>
                      ) : (
                        <div className="flex items-center justify-end gap-2">
-                         <MarkCheckboxes row={row} mark={marks[row.id]} disabled={sunday || !row.eligible || savingOne[row.id]} reason={reason} onPick={(next) => setMarks((v) => {
+                         <MarkCheckboxes row={row} mark={marks[row.id]} disabled={saving || sunday || !row.eligible || savingOne[row.id]} reason={reason} onPick={(next) => setMarks((v) => {
                            if (!next) { const { [row.id]: _drop, ...rest } = v; return rest; }
                            return { ...v, [row.id]: next };
                          })} />
                          {marks[row.id] && !sunday && row.eligible && !savingOne[row.id] && (
-                           <Button type="button" size="sm" onClick={() => saveOne(row.id, marks[row.id]!)} disabled={savingOne[row.id]} data-testid={`button-save-one-${row.id}`}>
+                           <Button type="button" size="sm" onClick={() => saveOne(row.id, marks[row.id]!)} disabled={saving || savingOne[row.id]} data-testid={`button-save-one-${row.id}`}>
                              {savingOne[row.id] ? 'Saving…' : 'Save'}
                            </Button>
                          )}
@@ -2529,24 +2538,26 @@ interface MonthAttendanceModule { module: string; moduleName: string; dates: Rec
 interface MonthAttendancePayload { student: { id: string; fullName: string; dateOfJoining: string }; modules: MonthAttendanceModule[]; }
 
 function MonthlyStudentAttendancePanel({
+  onSaved,
   moduleId,
   moduleLabel,
   students,
 }: {
   moduleId: string;
   moduleLabel: string;
+  onSaved: () => void;
   students: Array<{ id: string; fullName: string; fathersName?: string; dateOfJoining: string }>;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [selectedId, setSelectedId] = useState('');
-  const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [month, setMonth] = useState(() => todayIso().slice(0, 7));
   const [data, setData] = useState<MonthAttendancePayload | null>(null);
-  const [draft, setDraft] = useState<Record<string, 'present' | 'absent' | 'leave'>>({});
+  const [draft, setDraft] = useState<Record<string, Mark>>({});
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [overwriteLocked, setOverwriteLocked] = useState(false);
-const [error, setError] = useState('');
+  const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
   // The student roster is a snapshot of who was enrolled on or before the chosen
@@ -2555,8 +2566,8 @@ const [error, setError] = useState('');
   // keeps the students who were there at the time.
   const roster = useMemo(() => {
     const [y, m] = month.split('-').map(Number);
-    const monthEnd = y && m ? new Date(y, m, 0) : null;
-    return students.filter((s) => !monthEnd || s.dateOfJoining <= monthEnd.toISOString().slice(0, 10));
+    const monthEnd = y && m ? new Date(Date.UTC(y, m, 0)) : null;
+    return students.filter((s) => !monthEnd || s.dateOfJoining.slice(0, 10) <= monthEnd.toISOString().slice(0, 10));
   }, [students, month]);
 
   const resetState = () => {
@@ -2564,6 +2575,7 @@ const [error, setError] = useState('');
     setSelectedId('');
     setData(null);
     setDraft({});
+    setOverwriteLocked(false);
     setError('');
     setNotice('');
   };
@@ -2579,7 +2591,7 @@ const matches = useMemo(() => {
   }, [query, roster]);
 
   const selected = roster.find((s) => s.id === selectedId) ?? null;
-  const mod = data?.modules.find((m) => m.module === moduleId) ?? data?.modules[0] ?? null;
+  const mod = data?.modules.find((m) => m.module === moduleId) ?? null;
   // If the selected student drops out of the roster when the month changes, clear the
   // selection rather than showing a ghost row from an earlier month.
   useEffect(() => {
@@ -2598,8 +2610,10 @@ const matches = useMemo(() => {
   }, [mod]);
 
   const load = async (studentId = selectedId, monthValue = month) => {
-    if (!studentId) { setError('Select a student from the list.'); return; }
-    setLoading(true); setError(''); setNotice('');
+    if (!studentId || !monthValue) { setError('Select a student and a month.'); return; }
+    setLoading(true); setError('');
+    setNotice('');
+    setData(null); setDraft({}); setOverwriteLocked(false);
     try {
       const res = await fetch(`/api/teacher/attendance/student-month?studentId=${encodeURIComponent(studentId)}&month=${encodeURIComponent(monthValue)}`, { credentials: 'same-origin' });
       const text = await res.text();
@@ -2611,17 +2625,11 @@ const matches = useMemo(() => {
         return;
       }
       const payload = json as MonthAttendancePayload;
-      setData(payload);
-      const target = payload.modules.find((m) => m.module === moduleId) ?? payload.modules[0];
-      const next: Record<string, 'present' | 'absent' | 'leave'> = {};
-      if (target) {
-        for (const [, byDate] of Object.entries(target.weeks)) {
-          for (const [date, v] of Object.entries(byDate)) {
-            next[date] = v.leave ? 'leave' : v.present ? 'present' : 'absent';
-          }
-        }
+      if (payload.student.id !== studentId || !payload.modules.some((m) => m.module === moduleId)) {
+        setError('Could not match the student and module for this register.');
+        return;
       }
-      setDraft(next);
+      setData(payload);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not load monthly attendance.');
       setData(null);
@@ -2630,23 +2638,33 @@ const matches = useMemo(() => {
     }
   };
 
-  // A day that has not happened yet cannot be marked. Save Month used to send every date
-  // of the month, so saving on the 23rd quietly wrote the rest of the month (unticked days
-  // as absent) and those days then read as "already marked".
   const isFuture = (date: string) => date > todayIso();
-  const isBlocked = (date: string) => isFuture(date) || (mod?.eventDates.includes(date) ?? false) || cancelledMap.has(date);
-  const isLocked = (date: string) => {
-    if (!mod) return false;
-    const slot = mod.dates[date];
-    return slot ? (mod.weeks[String(slot.week)]?.[date]?.locked ?? false) : false;
+  const isBlocked = (date: string) => !mod?.dates[date] || isFuture(date) || mod.eventDates.includes(date) || cancelledMap.has(date);
+  const savedMark = (date: string): Mark | undefined => {
+    const slot = mod?.dates[date];
+    const cell = slot && mod?.weeks[String(slot.week)]?.[date];
+    if (!cell) return;
+    if (cell.leave) return 'leave';
+    if (cell.present) return 'present';
+    return cell.locked ? 'absent' : undefined;
   };
+  const isLocked = (date: string) => savedMark(date) !== undefined;
+  // The draft contains only teacher selections. A blank day has no mark to submit.
+  const records = Object.entries(draft)
+    .filter(([date, mark]) => !isBlocked(date) && (!isLocked(date) || overwriteLocked) && mark !== savedMark(date))
+    .map(([date, mark]) => ({ date, mark }));
 
-  const setMark = (date: string, mark: 'present' | 'absent' | 'leave') => {
+  const setMark = (date: string, mark: Mark) => {
     if (isBlocked(date) || (isLocked(date) && !overwriteLocked)) return;
-    setDraft((d) => ({ ...d, [date]: mark }));
+    setDraft((d) => {
+      const next = { ...d };
+      if (next[date] === mark) delete next[date];
+      else next[date] = mark;
+      return next;
+    });
   };
 
-  const fillAll = (mark: 'present' | 'absent' | 'leave') => {
+  const fillAll = (mark: Mark) => {
     if (!mod) return;
     setDraft((d) => {
       const next = { ...d };
@@ -2660,11 +2678,8 @@ const matches = useMemo(() => {
   };
 
   const saveMonth = async () => {
-    if (!selectedId || !mod) return;
+    if (!selectedId || !mod || !records.length || saving || loading) return;
     setSaving(true); setError(''); setNotice('');
-    const records = Object.entries(mod.dates)
-      .filter(([date]) => !isBlocked(date))
-      .map(([date]) => ({ date, mark: draft[date] ?? 'absent' }));
     try {
       const res = await fetch('/api/teacher/attendance/student-month-bulk', {
         method: 'POST',
@@ -2672,11 +2687,12 @@ const matches = useMemo(() => {
         body: JSON.stringify({ studentId: selectedId, records, unlockLocked: overwriteLocked }),
       });
       const json = await res.json().catch(() => ({}));
-      if (!res.ok) { setError(json?.error ?? 'Could not save monthly attendance.'); return; }
-      const saved = Array.isArray(json.saved) ? json.saved.length : 0;
-      const skipped = Array.isArray(json.skipped) ? json.skipped.length : 0;
-      setNotice(skipped ? `Saved ${saved} day(s) for ${moduleLabel}. ${skipped} skipped (locked/event/class not held/invalid).` : `Saved ${saved} day(s) for ${moduleLabel}.`);
+      if (!res.ok || !Array.isArray(json.saved) || !Array.isArray(json.skipped)) { setError(json?.error ?? 'Could not save monthly attendance.'); return; }
+      const saved = json.saved.length;
+      const skipped = json.skipped.length;
       await load(selectedId, month);
+      setNotice(skipped ? `Saved ${saved} day(s) for ${moduleLabel}. ${skipped} skipped (locked/event/class not held/invalid).` : `Saved ${saved} day(s) for ${moduleLabel}.`);
+      if (saved > 0) onSaved();
     } catch {
       setError('Could not save monthly attendance. Try again.');
     } finally {
@@ -2701,9 +2717,9 @@ const matches = useMemo(() => {
     return cells;
   }, [mod, month]);
 
-  const markBtn = (date: string, mark: 'present' | 'absent' | 'leave', label: string) => {
-    const active = (draft[date] ?? 'absent') === mark;
-    const disabled = isBlocked(date) || (isLocked(date) && !overwriteLocked);
+  const markBtn = (date: string, mark: Mark, label: string) => {
+    const active = (draft[date] ?? savedMark(date)) === mark;
+    const disabled = saving || isBlocked(date) || (isLocked(date) && !overwriteLocked);
     const activeStyle = mark === 'present'
       ? 'border-emerald-600 bg-emerald-500/15 text-emerald-700'
       : mark === 'absent'
@@ -2741,10 +2757,10 @@ const matches = useMemo(() => {
             </div>
             <div className="grid gap-1.5">
               <label className="text-sm font-medium" htmlFor="monthly-month">Month</label>
-              <Input id="monthly-month" type="month" value={month} onChange={(e) => setMonth(e.target.value)} data-testid="input-monthly-month" />
+              <Input id="monthly-month" type="month" value={month} disabled={loading || saving} onChange={(e) => { setMonth(e.target.value); setData(null); setDraft({}); setOverwriteLocked(false); setNotice(''); }} data-testid="input-monthly-month" />
             </div>
-            <Button type="button" variant="outline" onClick={() => load(selectedId, month)} disabled={!selectedId || loading} data-testid="button-load-monthly-attendance">{loading ? 'Loading…' : 'Load'}</Button>
-            <Button type="button" onClick={saveMonth} disabled={!selectedId || !mod || saving} data-testid="button-save-monthly-attendance"><Check size={14} /> {saving ? 'Saving…' : 'Save Month'}</Button>
+            <Button type="button" variant="outline" onClick={() => load(selectedId, month)} disabled={!selectedId || !month || loading || saving} data-testid="button-load-monthly-attendance">{loading ? 'Loading…' : 'Load'}</Button>
+            <Button type="button" onClick={saveMonth} disabled={loading || saving || !records.length} data-testid="button-save-monthly-attendance"><Check size={14} /> {saving ? 'Saving…' : 'Save Month'}</Button>
           </div>
 
           {query.trim() && (
@@ -2755,7 +2771,7 @@ const matches = useMemo(() => {
                     <button
                       key={s.id}
                       type="button"
-                      onClick={() => { setSelectedId(s.id); setData(null); setDraft({}); setNotice(''); setError(''); setQuery(''); }}
+                      disabled={loading || saving} onClick={() => { setSelectedId(s.id); setData(null); setDraft({}); setOverwriteLocked(false); setNotice(''); setError(''); setQuery(''); }}
                       className={`rounded-full border px-2.5 py-1 text-xs ${selectedId === s.id ? 'border-primary bg-primary/10 text-primary' : 'border-border bg-card hover:bg-muted'}`}
                       data-testid={`monthly-student-${s.id}`}
                     >
@@ -2774,11 +2790,14 @@ const matches = useMemo(() => {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-sm font-semibold">Fill days:</span>
-                  <Button type="button" size="sm" variant="outline" onClick={() => fillAll('present')}>All P</Button>
-                  <Button type="button" size="sm" variant="outline" onClick={() => fillAll('absent')}>All A</Button>
-                  <Button type="button" size="sm" variant="outline" onClick={() => fillAll('leave')}>All L</Button>
+                  <Button type="button" size="sm" variant="outline" disabled={saving} onClick={() => fillAll('present')}>All P</Button>
+                  <Button type="button" size="sm" variant="outline" disabled={saving} onClick={() => fillAll('absent')}>All A</Button>
+                  <Button type="button" size="sm" variant="outline" disabled={saving} onClick={() => fillAll('leave')}>All L</Button>
                 </div>
-                <Button type="button" size="sm" variant={overwriteLocked ? 'default' : 'outline'} onClick={() => setOverwriteLocked((v) => !v)} data-testid="button-monthly-unlock">
+                <Button type="button" size="sm" variant={overwriteLocked ? 'default' : 'outline'} disabled={saving} onClick={() => {
+                  if (overwriteLocked) setDraft((d) => Object.fromEntries(Object.entries(d).filter(([date]) => !isLocked(date))));
+                  setOverwriteLocked(!overwriteLocked);
+                }} data-testid="button-monthly-unlock">
                   {overwriteLocked ? 'Unlock: On' : 'Unlock'}
                 </Button>
               </div>
@@ -2795,7 +2814,7 @@ const matches = useMemo(() => {
                     const eventDay = mod.eventDates.includes(date);
                     const cancelledReason = cancelledMap.get(date);
                     const locked = isLocked(date);
-                    const mark = draft[date] ?? 'absent';
+                    const mark = draft[date] ?? savedMark(date);
                     return (
                       <div key={date} className={`min-h-[72px] border-b border-r border-border/50 p-1.5 ${!teachable ? 'bg-muted/10' : eventDay ? 'bg-amber-50/70' : cancelledReason ? 'bg-slate-100/80' : ''}`}>
                         <div className="mb-0.5 flex items-center justify-between gap-1">
@@ -2815,7 +2834,7 @@ const matches = useMemo(() => {
                           )}
                         {teachable && !eventDay && !cancelledReason && !isFuture(date) && (
                           <div className="mt-1 text-[10px] text-muted-foreground">
-                            {locked ? (overwriteLocked ? 'Locked (can overwrite)' : (mark === 'present' ? 'Present' : mark === 'leave' ? 'Leave' : 'Absent')) : (mark === 'present' ? 'Present' : mark === 'leave' ? 'Leave' : 'Absent')}
+                            {mark === 'present' ? 'Present' : mark === 'leave' ? 'Leave' : mark === 'absent' ? 'Absent' : 'Pending'}
                           </div>
                         )}
                       </div>
@@ -2823,7 +2842,7 @@ const matches = useMemo(() => {
                   })}
                 </div>
               </div>
-              <p className="text-xs text-muted-foreground">Calendar month view for <strong>{moduleLabel}</strong>. Sundays/non-teaching days before joining are not markable. Event and class-not-held days follow the same rules as daily attendance.</p>
+              <p className="text-xs text-muted-foreground">Only the dates you mark are saved for <strong>{moduleLabel}</strong>. Click a draft mark again to clear it. Blank days stay pending.</p>
             </>
           )}
 

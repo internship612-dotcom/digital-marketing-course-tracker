@@ -3334,7 +3334,7 @@ function weekAndDayFor(
   date: Date,
   leftOn: string | null = null,
 ): { week: number; day: (typeof DAY_FLAG_ORDER)[number] } | null {
-  if (!joinedOn) return null;
+  if (!joinedOn || isoDay(date) < joinedOn) return null;
   if (leftOn && isoDay(date) > leftOn) return null; // after the student left the course
   const joinDate = new Date(`${joinedOn}T00:00:00Z`);
   if (Number.isNaN(joinDate.getTime())) return null;
@@ -3357,6 +3357,49 @@ function isLocked(lockedDays: number | null | undefined, day: (typeof DAY_FLAG_O
   return ((lockedDays ?? 0) & dayBit(day)) !== 0;
 }
 
+type AttendanceMark = "present" | "absent" | "leave";
+
+function validMark(mark: unknown): mark is AttendanceMark {
+  return mark === "present" || mark === "absent" || mark === "leave";
+}
+
+// An attendance row spans six dates. Update only the selected column and its two bits,
+// including when two teachers save different days of the same week at the same time.
+async function saveAttendanceDay(
+  studentId: string,
+  module: string,
+  recordedBy: number,
+  slot: NonNullable<ReturnType<typeof weekAndDayFor>>,
+  mark: AttendanceMark,
+  allowEdit: boolean,
+): Promise<boolean> {
+  const { day, week } = slot;
+  const bit = dayBit(day);
+  const present = mark !== "absent";
+  const leave = mark === "leave";
+  const [saved] = await db.insert(attendanceTable)
+    .values({
+      studentId, module, week, recordedBy, status: "present",
+      [day]: present, lockedDays: bit, leaveDays: leave ? bit : 0,
+    })
+    .onConflictDoUpdate({
+      target: [attendanceTable.studentId, attendanceTable.module, attendanceTable.week],
+      set: {
+        [day]: present,
+        lockedDays: sql`${attendanceTable.lockedDays} | ${bit}`,
+        leaveDays: leave
+          ? sql`${attendanceTable.leaveDays} | ${bit}`
+          : sql`${attendanceTable.leaveDays} & ${~bit}`,
+        recordedBy,
+        recordedAt: new Date(),
+      },
+      setWhere: allowEdit ? undefined : sql`(${attendanceTable.lockedDays} & ${bit}) = 0
+        AND NOT ${attendanceTable[day]} AND (${attendanceTable.leaveDays} & ${bit}) = 0`,
+    })
+    .returning({ id: attendanceTable.studentId });
+  return Boolean(saved);
+}
+
 // Today on the institute's calendar (IST). Attendance can only be written for a day that
 // has already started — a future day saved early would read as "already marked".
 function todayIstIso(): string {
@@ -3370,7 +3413,7 @@ function isFutureDay(date: Date): boolean {
 function parseDayParam(value: unknown): Date | null {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
   const date = new Date(`${value}T00:00:00Z`);
-  return Number.isNaN(date.getTime()) ? null : date;
+  return Number.isNaN(date.getTime()) || isoDay(date) !== value ? null : date;
 }
 
 router.get(
@@ -3482,7 +3525,7 @@ router.get(
       return;
     }
     const [students, rows, events, cancellations] = await Promise.all([
-      db.select({ id: studentsTable.id, dateOfJoining: studentsTable.dateOfJoining, leftOn: studentsTable.leftOn }).from(studentsTable),
+      db.select({ id: studentsTable.id, dateOfJoining: studentsTable.dateOfJoining, leftOn: studentsTable.leftOn }).from(studentsTable).where(teacherStudentScope(req)),
       db.select().from(attendanceTable).where(eq(attendanceTable.module, module)),
       eventDates(),
       classCancellationsFor([module]),
@@ -3534,6 +3577,7 @@ router.get(
     const students = await db
       .select()
       .from(studentsTable)
+      .where(teacherStudentScope(req))
       .orderBy(asc(studentsTable.fullName));
     // Only students enrolled on or before this date show up. A teacher marking a day in
     // November must not see students who enrolled in December — the register for that
@@ -3588,6 +3632,10 @@ router.post(
       leave?: unknown;
     };
     const date = parseDayParam(body.date);
+    if (date && (await eventDates()).has(isoDay(date))) {
+      res.status(409).json({ error: "Attendance cannot be saved on an event day." });
+      return;
+    }
     if (date && await classCancellationFor(req.auth.module, isoDay(date))) {
       res.status(409).json({ error: "This module's class is marked as canceled for that date." });
       return;
@@ -3611,81 +3659,33 @@ router.post(
     }
 
     const touched = [...new Set([...present, ...absent, ...leave])];
+    if (touched.length !== present.length + absent.length + leave.length) {
+      res.status(400).json({ error: "Choose a single mark for each student." });
+      return;
+    }
     const students = await db
       .select({ id: studentsTable.id, dateOfJoining: studentsTable.dateOfJoining, leftOn: studentsTable.leftOn })
       .from(studentsTable)
-      .where(inArray(studentsTable.id, touched));
-    const existing = await db
-      .select()
-      .from(attendanceTable)
-      .where(
-        and(
-          eq(attendanceTable.module, req.auth.module),
-          inArray(attendanceTable.studentId, touched),
-        ),
-      );
-
+      .where(and(teacherStudentScope(req), inArray(studentsTable.id, touched)));
     const presentSet = new Set(present);
     const leaveSet = new Set(leave);
     let saved = 0;
-    let skipped = 0;
+    let skipped = touched.length - students.length;
     for (const student of students) {
       const slot = weekAndDayFor(student.dateOfJoining, date, student.leftOn);
       if (!slot) {
         skipped += 1;
         continue;
       }
-      const row = existing.find(
-        (r) => r.studentId === student.id && r.week === slot.week,
-      );
-      // Only this one day moves; the rest of the week keeps whatever it held.
-      const flags = Object.fromEntries(
-        DAY_FLAG_ORDER.map((key) => [key, row ? Boolean(row[key]) : false]),
-      ) as Record<(typeof DAY_FLAG_ORDER)[number], boolean>;
-      flags[slot.day] = presentSet.has(student.id) || leaveSet.has(student.id);
-      // Leave marks the day attended, but the leave bit says why.
-      const leaveDays = leaveSet.has(student.id)
-        ? (row?.leaveDays ?? 0) | dayBit(slot.day)
-        : (row?.leaveDays ?? 0) & ~dayBit(slot.day);
-      // The lock bits are still written so "today was handled" stays derivable for the
-      // status icons (an absence leaves the day flag false), but they no longer refuse
-      // an edit — this day is saved as whatever was just submitted.
-      const lockedDays = (row?.lockedDays ?? 0) | dayBit(slot.day);
-      await db
-        .insert(attendanceTable)
-        .values({
-          studentId: student.id,
-          module: req.auth.module,
-          week: slot.week,
-          status: "present",
-          ...flags,
-          leaveDays,
-          lockedDays,
-          recordedBy: Number(req.auth.userId),
-        })
-        .onConflictDoUpdate({
-          target: [
-            attendanceTable.studentId,
-            attendanceTable.module,
-            attendanceTable.week,
-          ],
-          set: {
-            status: "present",
-            ...flags,
-            leaveDays,
-            lockedDays,
-            recordedBy: Number(req.auth.userId),
-            recordedAt: new Date(),
-          },
-        });
+      const mark = leaveSet.has(student.id) ? "leave" : presentSet.has(student.id) ? "present" : "absent";
+      await saveAttendanceDay(student.id, req.auth.module, Number(req.auth.userId), slot, mark, true);
       saved += 1;
     }
     res.json({ saved, skipped });
   },
 );
 
-// Mark attendance for a single student on a date. If that day was already locked/marked
-// for the student, it is not overwritten — previously marked attendance stays as-is.
+// An explicit single-student edit changes only the selected date.
 router.post(
   "/teacher/attendance/student",
   requireRole("teacher"),
@@ -3700,12 +3700,16 @@ router.post(
       mark?: "present" | "absent" | "leave";
     };
     const date = parseDayParam(body.date);
-    if (!date || !body.studentId || !body.mark) {
+    if (!date || !body.studentId || !validMark(body.mark)) {
       res.status(400).json({ error: "Date, student and mark are required." });
       return;
     }
     if (isFutureDay(date)) {
       res.status(400).json({ error: "Attendance cannot be marked for a future date." });
+      return;
+    }
+    if (date && (await eventDates()).has(isoDay(date))) {
+      res.status(409).json({ error: "Attendance cannot be saved on an event day." });
       return;
     }
     if (date && await classCancellationFor(req.auth.module, isoDay(date))) {
@@ -3716,7 +3720,7 @@ router.post(
     const student = await db
       .select({ id: studentsTable.id, dateOfJoining: studentsTable.dateOfJoining, leftOn: studentsTable.leftOn })
       .from(studentsTable)
-      .where(eq(studentsTable.id, body.studentId))
+      .where(and(teacherStudentScope(req), eq(studentsTable.id, body.studentId)))
       .limit(1);
     if (student.length === 0) {
       res.status(404).json({ error: "Student not found." });
@@ -3746,58 +3750,22 @@ router.post(
     // register still knows this day was handled, but the upsert below overwrites it.
     const alreadyMarked = row.length > 0 && isLocked(row[0].lockedDays ?? 0, slot.day);
 
-    const isPresent = body.mark === "present" || body.mark === "leave";
-    const flags = Object.fromEntries(
-      DAY_FLAG_ORDER.map((key) => [key, false]),
-    ) as Record<(typeof DAY_FLAG_ORDER)[number], boolean>;
-    flags[slot.day] = isPresent;
-
-    const leaveDays = body.mark === "leave"
-      ? (row.length > 0 ? (row[0].leaveDays ?? 0) : 0) | dayBit(slot.day)
-      : (row.length > 0 ? (row[0].leaveDays ?? 0) : 0) & ~dayBit(slot.day);
-
-    const lockedDays = (row.length > 0 ? (row[0].lockedDays ?? 0) : 0) | dayBit(slot.day);
-
-    await db
-      .insert(attendanceTable)
-      .values({
-        studentId: body.studentId,
-        module: req.auth.module,
-        week: slot.week,
-        status: "present",
-        ...flags,
-        leaveDays,
-        lockedDays,
-        recordedBy: Number(req.auth.userId),
-      })
-      .onConflictDoUpdate({
-        target: [
-          attendanceTable.studentId,
-          attendanceTable.module,
-          attendanceTable.week,
-        ],
-        set: {
-          status: "present",
-          ...flags,
-          leaveDays,
-          lockedDays,
-          recordedBy: Number(req.auth.userId),
-          recordedAt: new Date(),
-        },
-      });
-
+    await saveAttendanceDay(body.studentId, req.auth.module, Number(req.auth.userId), slot, body.mark, true);
     res.json({ saved: true, alreadyMarked });
   },
 );
 
-// Get one student's month attendance across every module they are enrolled in.
-// Returns per-module week rows with day flags + leave/locked bits plus calendar events
-// for the month so the UI can render a P/A/L grid.
+// Monthly attendance belongs to the signed-in teacher module.
 router.get(
   "/teacher/attendance/student-month",
   requireRole("teacher"),
   async (req, res): Promise<void> => {
     try {
+      const moduleId = req.auth?.module;
+      if (!moduleId) {
+        res.status(400).json({ error: "Missing module." });
+        return;
+      }
       const studentId = typeof req.query.studentId === "string" ? req.query.studentId : null;
       const month = typeof req.query.month === "string" ? req.query.month : null; // YYYY-MM
       if (!studentId || !month) {
@@ -3820,7 +3788,7 @@ router.get(
       const student = await db
         .select({ id: studentsTable.id, fullName: studentsTable.fullName, dateOfJoining: studentsTable.dateOfJoining, leftOn: studentsTable.leftOn })
         .from(studentsTable)
-        .where(eq(studentsTable.id, studentId))
+        .where(and(teacherStudentScope(req), eq(studentsTable.id, studentId)))
         .limit(1);
       if (student.length === 0) {
         res.status(404).json({ error: "Student not found." });
@@ -3839,56 +3807,51 @@ router.get(
       const cancellations = await db
         .select({ module: moduleClassCancellationsTable.module, date: sql<string>`${moduleClassCancellationsTable.date}::text`, reason: moduleClassCancellationsTable.reason })
         .from(moduleClassCancellationsTable)
-        .where(and(inArray(moduleClassCancellationsTable.module, ["ai", "dm", "sm"]), gte(moduleClassCancellationsTable.date, from), lte(moduleClassCancellationsTable.date, to)));
+        .where(and(eq(moduleClassCancellationsTable.module, moduleId), gte(moduleClassCancellationsTable.date, from), lte(moduleClassCancellationsTable.date, to)));
 
-      const modules = ["ai", "dm", "sm"];
-      const result: Record<string, unknown>[] = [];
+      const rows = await db
+        .select()
+        .from(attendanceTable)
+        .where(
+          and(
+            eq(attendanceTable.studentId, studentId),
+            eq(attendanceTable.module, moduleId),
+          ),
+        );
 
-      for (const module of modules) {
-        const rows = await db
-          .select()
-          .from(attendanceTable)
-          .where(
-            and(
-              eq(attendanceTable.studentId, studentId),
-              eq(attendanceTable.module, module),
-            ),
-          );
+      // All teaching dates in the month for this student, mapped to week+day.
+      const monthDates: Record<string, { week: number; day: string }> = {};
+      for (let d = 1; d <= 31; d++) {
+        const date = utcDay(year, m, d);
+        if (date.getUTCMonth() !== m) continue;
+        const isoDate = isoDay(date);
+        const slot = weekAndDayFor(student[0].dateOfJoining, date, student[0].leftOn);
+        if (!slot) continue; // Sunday or before joining
+        monthDates[isoDate] = { week: slot.week, day: slot.day };
+      }
 
-        // All teaching dates in the month for this student, mapped to week+day.
-        const monthDates: Record<string, { week: number; day: string }> = {};
-        for (let d = 1; d <= 31; d++) {
-          const date = new Date(year, m, d);
-          if (date.getMonth() !== m) continue;
-          const isoDate = date.getFullYear() + "-" + String(date.getMonth() + 1).padStart(2, "0") + "-" + String(date.getDate()).padStart(2, "0");
-          const slot = weekAndDayFor(student[0].dateOfJoining, date, student[0].leftOn);
-          if (!slot) continue; // Sunday or before joining
-          monthDates[isoDate] = { week: slot.week, day: slot.day };
-        }
+      const weekRows: Record<string, Record<string, { present: boolean; leave: boolean; locked: boolean }>> = {};
+      for (const [date, slot] of Object.entries(monthDates)) {
+        const row = rows.find((r) => r.week === slot.week);
+        const present = row ? Boolean(row[slot.day as keyof typeof row]) : false;
+        const dayKey = slot.day as (typeof DAY_FLAG_ORDER)[number];
+        const leave = row ? ((row.leaveDays ?? 0) & dayBit(dayKey)) !== 0 : false;
+        const locked = present || leave || isLocked(row?.lockedDays, dayKey);
+        if (!weekRows[slot.week]) weekRows[slot.week] = {};
+        weekRows[slot.week][date] = { present, leave, locked };
+      }
 
-        const weekRows: Record<string, Record<string, { present: boolean; leave: boolean; locked: boolean }>> = {};
-        for (const [date, slot] of Object.entries(monthDates)) {
-          const row = rows.find((r) => r.week === slot.week);
-          const present = row ? Boolean(row[slot.day as keyof typeof row]) : false;
-          const dayKey = slot.day as (typeof DAY_FLAG_ORDER)[number];
-          const leave = row ? ((row.leaveDays ?? 0) & dayBit(dayKey)) !== 0 : false;
-          const locked = row ? isLocked(row.lockedDays ?? 0, dayKey) : false;
-          if (!weekRows[slot.week]) weekRows[slot.week] = {};
-          weekRows[slot.week][date] = { present, leave, locked };
-        }
-
-        const cancelled = cancellations.filter((c) => c.module === module).map((c) => ({ date: c.date, reason: c.reason }));
-        result.push({
-          module,
-          moduleName: module === "ai" ? "Artificial Intelligence" : module === "dm" ? "Digital Marketing" : "Social Media",
+      res.json({
+        student: student[0],
+        modules: [{
+          module: moduleId,
+          moduleName: moduleLabel(moduleId),
           dates: monthDates,
           weeks: weekRows,
           eventDates: Array.from(eventDates),
-          cancelledDates: cancelled,
-        });
-      }
-
-      res.json({ student: student[0], modules: result });
+          cancelledDates: cancellations,
+        }],
+      });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : "Could not load monthly attendance." });
     }
@@ -3918,7 +3881,7 @@ router.post(
     const student = await db
       .select({ id: studentsTable.id, dateOfJoining: studentsTable.dateOfJoining, leftOn: studentsTable.leftOn })
       .from(studentsTable)
-      .where(eq(studentsTable.id, body.studentId))
+      .where(and(teacherStudentScope(req), eq(studentsTable.id, body.studentId)))
       .limit(1);
     if (student.length === 0) {
       res.status(404).json({ error: "Student not found." });
@@ -3928,79 +3891,23 @@ router.post(
     const saved: string[] = [];
     const skipped: string[] = [];
     const unlockLocked = body.unlockLocked === true;
-    const weekState = new Map<number, { flags: Record<(typeof DAY_FLAG_ORDER)[number], boolean>; leaveDays: number; lockedDays: number }>();
-
+    const events = await eventDates();
+    const cancelled = (await classCancellationsFor([req.auth.module])).get(req.auth.module);
     for (const rec of body.records) {
-      const date = parseDayParam(rec.date);
-      if (!date || !rec.mark || isFutureDay(date)) { skipped.push(rec.date); continue; }
-      if (await classCancellationFor(req.auth.module, isoDay(date))) { skipped.push(rec.date); continue; }
+      const date = parseDayParam(rec?.date);
+      if (!date || !validMark(rec.mark) || isFutureDay(date) || events.has(rec.date)) {
+        skipped.push(rec?.date);
+        continue;
+      }
+      if (cancelled?.has(rec.date)) { skipped.push(rec.date); continue; }
 
       const slot = weekAndDayFor(student[0].dateOfJoining, date, student[0].leftOn);
       if (!slot) { skipped.push(rec.date); continue; }
-
-      let state = weekState.get(slot.week);
-      if (!state) {
-        const row = await db
-          .select()
-          .from(attendanceTable)
-          .where(
-            and(
-              eq(attendanceTable.studentId, body.studentId),
-              eq(attendanceTable.module, req.auth.module),
-              eq(attendanceTable.week, slot.week),
-            ),
-          )
-          .limit(1);
-        state = {
-          flags: Object.fromEntries(
-            DAY_FLAG_ORDER.map((key) => [key, row.length > 0 ? Boolean(row[0][key]) : false]),
-          ) as Record<(typeof DAY_FLAG_ORDER)[number], boolean>,
-          leaveDays: row.length > 0 ? (row[0].leaveDays ?? 0) : 0,
-          lockedDays: row.length > 0 ? (row[0].lockedDays ?? 0) : 0,
-        };
-      }
-
-      if (!unlockLocked && isLocked(state.lockedDays, slot.day)) {
-        skipped.push(rec.date);
-        continue;
-      }
-
-      const isPresent = rec.mark === "present" || rec.mark === "leave";
-      state.flags[slot.day] = isPresent;
-      state.leaveDays = rec.mark === "leave"
-        ? state.leaveDays | dayBit(slot.day)
-        : state.leaveDays & ~dayBit(slot.day);
-      state.lockedDays = state.lockedDays | dayBit(slot.day);
-      weekState.set(slot.week, state);
-
-      await db
-        .insert(attendanceTable)
-        .values({
-          studentId: body.studentId,
-          module: req.auth.module,
-          week: slot.week,
-          status: "present",
-          ...state.flags,
-          leaveDays: state.leaveDays,
-          lockedDays: state.lockedDays,
-          recordedBy: Number(req.auth.userId),
-        })
-        .onConflictDoUpdate({
-          target: [
-            attendanceTable.studentId,
-            attendanceTable.module,
-            attendanceTable.week,
-          ],
-          set: {
-            status: "present",
-            ...state.flags,
-            leaveDays: state.leaveDays,
-            lockedDays: state.lockedDays,
-            recordedBy: Number(req.auth.userId),
-            recordedAt: new Date(),
-          },
-        });
-      saved.push(rec.date);
+      const written = await saveAttendanceDay(
+        body.studentId, req.auth.module, Number(req.auth.userId), slot, rec.mark, unlockLocked,
+      );
+      if (written) saved.push(rec.date);
+      else skipped.push(rec.date);
     }
 
     res.json({ saved, skipped });
