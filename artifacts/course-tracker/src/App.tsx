@@ -4571,10 +4571,12 @@ function StudentDateField({ label, testId, value, onChange }: { label: string; t
   </label>;
 }
 
+const enrolmentCourses = ['AI Digital Pro - 6 Months', 'AI Digital Pro - 3 Months'];
+
 function StudentEnrolForm({ kicker, total, creating, photoBase, onCreate }: { kicker: string; total: number; creating: boolean; photoBase: string; onCreate: (data: NewStudentInput) => Promise<Student> }) {
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
-  const emptyForm = { fullName: '', fathersName: '', course: '', admissionDate: '', dateOfJoining: '', contactNumber: '', guardianContact: '', address: '', email: '', password: '', confirmPassword: '' };
+  const emptyForm = { fullName: '', fathersName: '', course: enrolmentCourses[0], admissionDate: '', dateOfJoining: '', contactNumber: '', guardianContact: '', address: '', email: '', password: '', confirmPassword: '' };
   const [form, setForm] = useState(emptyForm);
   // The photo is held here and attached straight after the record exists, because the
   // student only gets an id once the create has gone through.
@@ -4644,7 +4646,11 @@ function StudentEnrolForm({ kicker, total, creating, photoBase, onCreate }: { ki
       <form onSubmit={handleEnroll} className="mt-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
         <div><Field label="Full name" value={form.fullName} onChange={updateForm('fullName')} minLength={2} placeholder="Enter full name" required data-testid="input-student-full-name" /></div>
         <div><Field label="Father's name" value={form.fathersName} onChange={updateForm('fathersName')} minLength={2} placeholder="Enter father's name" required data-testid="input-student-fathers-name" /></div>
-        <Field label="Course" value={form.course} onChange={updateForm('course')} minLength={2} placeholder="Enter course name" required data-testid="input-student-course" />
+        <label className="grid gap-1.5 text-sm font-medium">Course
+          <select className="h-9 w-full min-w-0 rounded-md border border-input bg-card px-3 text-sm" value={form.course} onChange={updateForm('course')} required data-testid="input-student-course">
+            {enrolmentCourses.map((course) => <option key={course} value={course}>{course}</option>)}
+          </select>
+        </label>
         <StudentDateField label="Admission date" testId="input-student-admission-date" value={form.admissionDate} onChange={(iso) => setForm((v) => ({ ...v, admissionDate: iso }))} />
         <StudentDateField label="Joining date" testId="input-student-doj" value={form.dateOfJoining} onChange={(iso) => setForm((v) => ({ ...v, dateOfJoining: iso }))} />
         <Field label="Contact number" value={form.contactNumber} onChange={updateForm('contactNumber')} minLength={6} maxLength={12} placeholder="Enter contact number" required data-testid="input-student-contact" />

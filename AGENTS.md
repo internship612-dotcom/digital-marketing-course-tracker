@@ -1,4 +1,4 @@
-# AGENTS.md — Course Tracker (Digital Marketing with AI)
+# AGENTS.md — Course Tracker (AI Digital Pro)
 
 Living notes for every agent working in this repo. Read this before changing code. `CLAUDE.md` has
 the older, very detailed history; this file records the **latest pass** and the current operating
@@ -6,7 +6,7 @@ rules. Where the two disagree, this file wins.
 
 ## What this app is
 
-Institute management app for a six-month "Digital Marketing with AI" course. Three roles:
+Institute management app for AI Digital Pro, previously Digital Marketing with AI. Four roles:
 
 - **Admin** — branches, modules, teacher logins, student register, reports, announcements, course files.
 - **Branch** — a branch desk that owns its modules, module logins and branch notices.
@@ -15,6 +15,14 @@ Institute management app for a six-month "Digital Marketing with AI" course. Thr
 
 Hard rule: a module owner never sees anything outside their module; a branch desk never sees another
 branch. Isolation is enforced on the API by session (`branchId` / `module`), not by request bodies.
+
+## AI Digital Pro enrolment (30 December 2026)
+
+- All branches and module desks use `StudentEnrolForm`. Add Student defaults to
+  `AI Digital Pro - 6 Months` and also offers `AI Digital Pro - 3 Months`. The selected label
+  is saved in `students.course`. Existing records can still carry older course names.
+- Duration selection currently applies to enrolment only. Attendance and reports still use
+  the existing six-month schedule. The three-month project plan is pending user instructions.
 
 ## Stack
 
